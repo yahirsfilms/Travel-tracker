@@ -2,7 +2,7 @@
 // Stored plans contain no cash transactions: every projection derives them from
 // the original ledger and the immutable V3 transition snapshot.
 import {uid,dayNumber,dateInZone} from './core.js';
-import {validateState,parseBackup,makeBackup,fundStats,bookingStatus} from './accounting.js';
+import {validateState,parseBackup,makeBackup,fundStats,fundValue,bookingStatus} from './accounting.js';
 import {fixedProjection} from './fixed-budget.js';
 import {createPlan,setFutureTarget,ENVELOPES} from './planning.js';
 import {createMultiTrip,projectMultiTrip,moveMultiBudget,reverseMultiMove,materializeTrip} from './multi-trip-planning.js';
@@ -51,7 +51,16 @@ export function deriveCoordinatedBook(s){
   let earnedAdjustment=0;for(const [day,delta]of historical){const original=entry.historicalDays?.find(d=>d.date===day);need(original,'Missing preserved historical daily entitlement.');const beforeEarned=Math.max(0,original.entitlement-original.spent),afterEarned=Math.max(0,original.entitlement-Math.max(0,original.spent+delta)),savedSpend=beforeEarned-afterEarned;earnedAdjustment-=savedSpend;emit(t.id+':historical-saving:'+day,{category:'Earlier daily correction',note:''},savedSpend,'savings',p.activationDate);emit(t.id+':historical-cash:'+day,{category:'Earlier daily backing correction',note:''},delta-savedSpend,'daily',day);}
   entry.effectivePriorEarnedSavings=(entry.priorEarnedSavings||0)+earnedAdjustment;
  }
- const deposit=sum(s.fund.ledger.map(x=>x.amount))-sum(baseline.fund.ledger.map(x=>x.amount));b.ledger=[];if(deposit-sharedSpending)b.ledger.push({id:'canonical-shared-difference',date:b.trips[0].plan.activationDate,amount:deposit-sharedSpending,note:'Derived canonical cash difference'});return b;
+ // Opening cash already reflects pre-coordination purchases. Fold the removed
+ // trip's opening spending into the shared offset once its plan is gone.
+ const removedOpeningSpending=sum(baseline.trips
+  .filter(t=>t.included&&!s.trips.some(current=>current.id===t.id))
+  .map(t=>sum(t.transactions.map(x=>fundValue(t,x.base)))));
+ const deposit=sum(s.fund.ledger.map(x=>x.amount))-sum(baseline.fund.ledger.map(x=>x.amount));
+ const sharedDifference=deposit+removedOpeningSpending-sharedSpending;
+ b.ledger=[];
+ if(sharedDifference)b.ledger.push({id:'canonical-shared-difference',date:b.trips[0].plan.activationDate,amount:sharedDifference,note:'Derived canonical cash difference'});
+ return b;
 }
 export function coordinatedProjection(s,{dates,instant}={}){
  const b=deriveCoordinatedBook(s),clocks={};dates={...dates};for(const t of b.trips){const clock=instant!==undefined?inspectClock(t.plan,instant):t.plan.clockReview?{review:true,date:t.plan.clock.date,...t.plan.clockReview}:null;clocks[t.id]=clock;dates[t.id]=clock?clock.date:dates[t.id]||t.plan.clock?.date||t.plan.activationDate;}

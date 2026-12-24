@@ -134,3 +134,18 @@ body:has(dialog[open]) #toast{display:none!important}
 #expense-form #expense-budget-summary {font-weight:650}
 #expense-form .expense-save {padding-bottom:max(.65rem,env(safe-area-inset-bottom))}
 #expense-form input, #expense-form select {scroll-margin-bottom:5rem}
+
+.trip-picker-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.5rem;
+}
+.trip-picker-row .select-trip {
+  grid-column: 1;
+  overflow-wrap: anywhere;
+}
+.trip-picker-row .trip-delete {
+  width: auto;
+  margin: 0;
+}

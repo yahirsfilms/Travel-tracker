@@ -1,3 +1,4 @@
+import { createIndependentTrip, deleteLegacyTrip } from "./trip-management.js";
 import {suggestedBudget,expenseBalance,expenseMoveAvailable,previewExpense} from './expense-review.js';
 import {compactDate,transactionTone,fundingLabel,transactionIcon} from './transaction-presentation.js';
 import {dailyHero,dailyProgress} from './daily-presentation.js';
@@ -7,7 +8,7 @@ import {reserveCard,reserveValues} from './reserve-card.js';
 import {previewFundChange} from './fund-preview.js';
 import {previewLegacyBudget} from './budget-preview.js';
 import {dailyOutlook,previewDailyPurchase} from './daily-clarity.js';
-import {coordinatedContext,activateCoordination,addCoordinatedTrip,coordinatedProjection,coordinatedTripView} from "./coordinated-budget.js";
+import {coordinatedContext,activateCoordination,coordinatedProjection,coordinatedTripView} from "./coordinated-budget.js";
 import {activateFixedBudget,fixedProjection,fixedMove,deriveFixedPlan,fixedTarget,refreshFixedClock,reviewFixedClock,settleFixedFunding,changeFixedDates,archiveFixedTrip,reopenFixedTrip} from "./fixed-budget.js";
 import {fixedReferenceSummary} from "./reference-views.js";
 import {setAppearance} from "./appearance.js";
@@ -26,7 +27,8 @@ import {
   csv,
   backupFingerprint,
 } from "./core.js";
-import { read, write, readLegacyRecovery } from "./db.js";
+import { read, write, readLegacyRecovery, listIndependentTrips, deleteIndependentTrip, writeSharedTripDeletion, readAllNotebooks, addNotebooks, noteBackups } from "./db.js";
+import { FULL_FORMAT, asFullBackup, makeFullBackup, planFullRestore } from "./full-backup.js";
 import {
   migrateState,
   validateState,
@@ -55,6 +57,8 @@ import {
   saveExpense,
   closeTrip,
 } from "./accounting.js";
+// iPhone only: Safari may delete a website's records after a week without use; the Home Screen app is kept.
+const safariTab = navigator.standalone === false, safariNote = "You opened Roam in Safari, which can delete its records after a week without use. Add Roam to your Home Screen and always open it from there.";
 const $ = (s) => document.querySelector(s),
   esc = (s) =>
     String(s).replace(
@@ -86,6 +90,8 @@ let deleted = null,
 $("#dialog").addEventListener("close", () => {
   if (reloadPending) location.reload();
 });
+const tripSelectionKey = "roam-iphone-test-selected-trip:" + (new URLSearchParams(location.search).get("notebook") || "main");
+let notebookKey = "data";
 let state,
   tab = "today",
   readyOffline = false,
@@ -101,7 +107,7 @@ const trip = () => state?.trips.find((t) => t.id === state.active),
     new Intl.NumberFormat("en-US", {
       style: "currency",
       currency: c,
-      minimumFractionDigits: 2,
+      minimumFractionDigits: c === "JPY" && n % 100 === 0 ? 0 : 2,
     }).format(n / 100),
   today = () =>
     dateInZone(
@@ -113,7 +119,7 @@ function fundStats(s){const f=cashFundStats(s);if(!s.fixedBudget)return f;const 
 function moneyView(){const x=fixedView();if(!x?.global)return x;const g=x.global;return {...x,balances:g.balances,uncovered:g.uncovered,commitmentShortfall:g.commitmentShortfall,dailyFundingShortfall:Object.values(g.views).reduce((n,v)=>n+v.dailyFundingShortfall,0)};}
 function safeSummary(s,t,date){
  if(!s.fixedBudget||t.id!==fixedContext(s).tripId)return rollingSummary(s,t,date);
- if(date<fixedContext(s).plan.activationDate&&!s.coordination)return {...rollingSummary(s,t,date),scheduled:true};
+ if(date<fixedContext(s).plan.activationDate&&!s.coordination)return {...rollingSummary(s,t,date),scheduled:true,fixed:fixedView(s,date)};
  const x=fixedView(s,date),days=Math.max(0,dayNumber(t.end)-Math.max(dayNumber(t.start),dayNumber(date))+1),tomorrow=x.days.find(d=>dayNumber(d.date)===dayNumber(date)+1);
  return {days,allowance:x.target,remaining:x.target-x.spentToday,safeToday:x.backedLeftToday,tomorrow:tomorrow?.target??null,spent:x.spentToday,original:fixedContext(s).plan.originalTarget,shortfall:Math.max(x.dailyFundingShortfall,x.uncovered,x.commitmentShortfall),status:t.closed?'Closed':date<t.start?'Upcoming':date>t.end?'Completed':'In progress',scheduled:date<t.start,needsSetup:false,fixed:x};
 }
@@ -129,11 +135,12 @@ let drafts = new Map();
 try { drafts=new Map(JSON.parse(sessionStorage.getItem(draftStorageKey)||"[]")); } catch {}
 function persistDrafts(){try{sessionStorage.setItem(draftStorageKey,JSON.stringify([...drafts]));}catch{}}
 
-let modalKey = "";
+let modalKey = "", modalDraftDay;
 function rememberDraft() {
  const form = $("#dialog form");
- if (!$("#dialog").open || !form || !modalKey) return;
+ if (!$("#dialog").open || !form || !modalKey || form.hasAttribute("data-no-draft")) return;
  const values = [...form.elements].filter(e=>e.id && e.type!=="file" && !["submit","button"].includes(e.type)).map(e=>({id:e.id,value:e.value,checked:e.checked}));
+ values.push({id:'draft-day',value:today()});
  if (form.dataset.dirty === "true") {drafts.set(modalKey, values);persistDrafts();}
 }
 function modal(html) {
@@ -144,7 +151,8 @@ function modal(html) {
  const form = $("#dialog form");
  modalKey = (trip()?.id || "global") + ":" + (form?.dataset.draftKey || form?.id || "") + ":" + (form?.dataset.draftTitle || heading?.textContent || "");
  const saved = drafts.get(modalKey);
- if (form && saved) {
+ modalDraftDay = saved?.find(v=>v.id==='draft-day')?.value;
+ if (form && saved && !form.hasAttribute("data-no-draft")) {
    for (const v of saved) { const e=document.getElementById(v.id); if(e) {e.value=v.value;if(e.type==="checkbox")e.checked=v.checked;} }
    form.dataset.dirty="true";
  }
@@ -181,6 +189,7 @@ function dateField(id, label, value) {
   return `<label for="${id}">${label}</label><input id="${id}" name="${id}" type="date" required value="${esc(value)}">`;
 }
 function field(id, label, value = "", type = "text", extra = "") {
+  if (type === "number" && /min="[\d.]/.test(extra) && !extra.includes("inputmode")) extra += ' inputmode="decimal"';
   return `<label for="${id}">${label}</label><input id="${id}" name="${id}" type="${type}" value="${esc(value)}" ${extra}>`;
 }
 function footer(label = "Save") {
@@ -188,10 +197,10 @@ function footer(label = "Save") {
 }
 async function commit(next) {
   if(next.revision!==state.revision)throw Error("Records changed. Review this operation again.");
-  if(JSON.stringify([next.trips,next.fund,next.settings,next.fixedBudget,next.coordination])!==JSON.stringify([state.trips,state.fund,state.settings,state.fixedBudget,state.coordination]))next.backupNeeded=true;
+  if(JSON.stringify([next.trips,next.fund,next.settings,next.fixedBudget,next.coordination])!==JSON.stringify([state.trips,state.fund,state.settings,state.fixedBudget,state.coordination])){next.backupNeeded=true;next.exportFresh=false;}
   if(next.fixedBudget){next=refreshFixedClock(next,Date.now());settleFixedFunding(next,dateInZone(fixedContext(next).plan.zone));}
   validateState(next);
-  state = await write(next, state.revision);
+  state = await write(next, state.revision, notebookKey);
   render();
 }
 async function change(fn) {
@@ -224,7 +233,7 @@ function entries(list,{showTrip=true}={}) {
 function fundCard(showAvailable = true) {
  const f=fundStats(state),c=state.fund.currency;
  if(!state.fund.initialized)return `<div class="card fund-card"><div><strong>Your travel money</strong><p class="small">Enter the money you actually have. Budgets are plans.</p></div><button class="quiet" data-action="fund">Set up money</button></div>`;
- return `<button class="card fund-card detail-card" data-action="money-detail"><span><span class="eyebrow">Travel money · recorded balance</span><strong class="fund-amount ${f.actual<0?'negative':''}">${money(f.actual,c)}</strong>${showAvailable?`<span class="small">${money(Math.max(0,f.availableToAllocate??f.unallocated),c)} ${f.shortfall?"unassigned · review shortfall":"available to assign"}${f.shortfall?' · '+money(f.shortfall,c)+' funding shortfall':''}</span>`:''}</span><span aria-hidden="true">›</span></button>`;
+ return `<button class="card fund-card detail-card" data-action="money-detail"><span><span class="eyebrow">${notebookKey === "data" ? "Travel money · recorded balance" : "This trip’s money"}</span><strong class="fund-amount ${f.actual<0?'negative':''}">${money(f.actual,c)}</strong>${showAvailable?`<span class="small">${money(Math.max(0,f.availableToAllocate??f.unallocated),c)} ${f.shortfall?"unassigned · review shortfall":"available to assign"}${f.shortfall?' · '+money(f.shortfall,c)+' funding shortfall':''}</span>`:''}</span><span aria-hidden="true">›</span></button>`;
 }
 function bookingCards() {
   const t = trip();
@@ -295,11 +304,11 @@ function fundForm(initialMode='deposit') {
       .reverse()
       .map(
         (e) =>
-          `<p class="small">${esc(e.date)} · ${esc(moneyEntryLabel(e.type))} · ${money(e.amount, c)}<br>${esc(e.note)}${e.type === "reconciliation" ? "<br>Recorded before " + money(e.before, c) + " → counted " + money(e.observed, c) : e.type === "opening" ? "<br>Counted " + money(e.observed, c) + " + earlier net spending " + money(e.historical, c) : ""}</p>`,
+          `<p class="small">${esc(compactDate(e.date))} · ${esc(moneyEntryLabel(e.type))} · ${money(e.amount, c)}<br>${esc(e.note)}${e.type === "reconciliation" ? "<br>Recorded before " + money(e.before, c) + " → counted " + money(e.observed, c) : e.type === "opening" ? "<br>Counted " + money(e.observed, c) + " + earlier net spending " + money(e.historical, c) : ""}</p>`,
       )
       .join(
         "",
-      )}</details>${(state.referenceFunds || []).length ? `<details><summary>Imported money history · read-only</summary>${state.referenceFunds.map((a) => `<div class="card"><p class="small">Archived balance at import: ${money(a.actual, a.fund.currency)}</p>${a.fund.ledger.map((e) => `<p class="small">${esc(e.date)} · ${esc(e.type)} · ${money(e.amount, a.fund.currency)}<br>${esc(e.note)}</p>`).join("")}</div>`).join("")}</details>` : ""}<button class="link" data-action="legacy-export">Export original V1 recovery, if available</button>`,
+      )}</details>${(state.referenceFunds || []).length ? `<details><summary>Imported money history · read-only</summary>${state.referenceFunds.map((a) => `<div class="card"><p class="small">Archived balance at import: ${money(a.actual, a.fund.currency)}</p>${a.fund.ledger.map((e) => `<p class="small">${esc(compactDate(e.date))} · ${esc(e.type)} · ${money(e.amount, a.fund.currency)}<br>${esc(e.note)}</p>`).join("")}</div>`).join("")}</details>` : ""}<button class="link" data-action="legacy-export">Export original V1 recovery, if available</button>`,
   );
   if($('#fund-mode').value!==initialMode){$('#fund-amount').value='';$('#fund-note').value='';}$('#fund-mode').value=initialMode;
   const update = () => {
@@ -372,23 +381,23 @@ function bookingForm(id, mode) {
   if (!mode) { bookingOverview(id); return; }
   const st = bookingStatus(t, b), bookingOperation = uid();
   modal(
-    `<h2>${esc(({pay:"Record payment",refund:"Record refund received",revise:"Edit agreed cost",service:"Change payment due date",cancel:"Cancel or revise cancellation",link:"Link existing record"})[mode]||b.name)}</h2><p>${esc(b.name)}</p>${b.serviceDate?`<p class="small">Due / service date: ${esc(b.serviceDate)}</p>`:''}<div class="notice">${b.cancelled ? "Cancelled · final cost " + money(b.fee) : "Agreed cost " + money(b.total)}<br>${money(st.paid)} paid · ${money(st.refunded)} refunds received<br>${money(st.unpaid)} unpaid · ${money(st.pendingRefund)} refund pending</div><p class="small">Only payments and received refunds change actual money. Cancellation releases the unpaid obligation. ${state.fixedBudget?"Keep the budget in its category; choose a separate budget move if needed.":"Keep the budget where it is or explicitly move released planning money to Daily."} Pending refunds stay unavailable.</p>${bookingRefundNotice(t,b)}${
+    `<h2>${esc(({pay:"Record payment",refund:"Record refund received",revise:"Edit agreed cost",service:"Change payment due date",cancel:"Cancel or revise cancellation",link:"Link existing record"})[mode]||b.name)}</h2><p>${esc(b.name)}</p>${b.serviceDate?`<p class="small">Due / service date: ${esc(compactDate(b.serviceDate))}</p>`:''}<div class="notice">${b.cancelled ? "Cancelled · final cost " + money(b.fee) : "Agreed cost " + money(b.total)}<br>${money(st.paid)} paid · ${money(st.refunded)} refunds received<br>${money(st.unpaid)} unpaid · ${money(st.pendingRefund)} refund pending</div><p class="small">Only payments and received refunds change actual money. Cancellation releases the unpaid obligation. ${state.fixedBudget?"Keep the budget in its category; choose a separate budget move if needed.":"Keep the budget where it is or explicitly move released planning money to Daily."} Pending refunds stay unavailable.</p>${bookingRefundNotice(t,b)}${
       t.included
         ? `<form id="booking-action" data-draft-key="booking-action-${esc(id)}-${esc(mode)}"><label for="booking-mode" hidden>Action</label><select id="booking-mode" hidden><option value="pay">Record actual payment</option><option value="refund">Record refund received</option><option value="link">Link an already-recorded payment / refund</option>${b.cancelled ? '<option value="cancel">Revise final cancellation cost</option>' : '<option value="revise">Revise total agreed cost</option><option value="service">Change due / service date</option><option value="cancel">Cancel · enter final cancellation cost</option>'}</select><div id="booking-link" hidden><label for="link-record">Existing unlinked record · no new expense</label><select id="link-record">${t.transactions
             .filter((x) => !x.bookingId && x.pool === b.pool)
             .map(
               (x) =>
-                `<option value="${esc(x.id)}">${esc(x.date)} · ${money(x.base)} · ${esc(x.note || x.category)}</option>`,
+                `<option value="${esc(x.id)}">${esc(compactDate(x.date))} · ${money(x.base)} · ${esc(x.note || x.category)}</option>`,
             )
             .join(
               "",
-            )}</select></div>${field("booking-amount", "Amount / new total / final cancellation cost in " + t.currency, "", "number", 'required min="0" step="0.01" inputmode="decimal"')}<div id="booking-fx"><label for="booking-currency">Payment / refund currency</label><select id="booking-currency">${options(currencies, t.currency)}</select>${field("booking-rate", "1 payment currency in " + t.currency, 1, "number", 'required min="0.000001" max="1000000" step="any" inputmode="decimal"')}<p class="small" id="booking-conversion"></p></div>${dateField("booking-action-date", "Payment, refund or change date", today())}${field("booking-note", "Reason or note", "", "text", 'required maxlength="800"')}<div id="cancel-options" hidden><label class="check-label"><input id="cancel-release" type="checkbox"> Move released planning money to Daily spending</label><p class="small">Leave unchecked to keep the budget in its current category. Actual money does not increase.</p></div>${footer("Record action")}</form>`
+            )}</select></div>${field("booking-amount", "Amount / new total / final cancellation cost in " + t.currency, "", "number", 'required min="0" step="0.01" inputmode="decimal"')}<div id="booking-fx"><label for="booking-currency">Payment / refund currency</label><select id="booking-currency">${options(currencies, t.currency)}</select><div id="booking-rate-row" class="grid"><div>${field("booking-rate", "1 payment currency in " + t.currency, 1, "number", 'required min="0.000001" max="1000000" step="any" inputmode="decimal"')}</div><div>${field("booking-rate-inverse","or","","number",'min="0.000001" step="any" inputmode="decimal"')}</div></div><p class="small" id="booking-conversion"></p></div>${dateField("booking-action-date", "Payment, refund or change date", today())}${field("booking-note", "Reason or note", "", "text", 'required maxlength="800"')}<div id="cancel-options" hidden><label class="check-label"><input id="cancel-release" type="checkbox"> Move released planning money to Daily spending</label><p class="small">Leave unchecked to keep the budget in its current category. Actual money does not increase.</p></div>${footer("Record action")}</form>`
         : '<button data-action="close" class="quiet">Close reference</button>'
-    }${t.included ? `<details><summary>Correct a payment or refund</summary><p class="small">Fix an entry mistake without claiming a new cash receipt. Earlier values remain in history.</p>${t.transactions.filter(x => x.bookingId === b.id).map(x => `<button class="link" data-action="correct-booking" data-id="${esc(x.id)}">Correct ${esc(x.date)} · ${money(x.base)}</button>`).join("")}</details>` : ""}<details><summary>Booking history</summary>${b.changes.map((e) => `<p class="small">${esc(e.date)} · ${esc(e.type)} · ${esc(e.note || "")} · total ${money(e.total)}${e.fee ? " · final cost " + money(e.fee) : ""}</p>`).join("")}${t.transactions
+    }${t.included ? `<details><summary>Correct a payment or refund</summary><p class="small">Fix an entry mistake without claiming a new cash receipt. Earlier values remain in history.</p>${t.transactions.filter(x => x.bookingId === b.id).map(x => `<button class="link" data-action="correct-booking" data-id="${esc(x.id)}">Correct ${esc(compactDate(x.date))} · ${money(x.base)}</button>`).join("")}</details>` : ""}<details><summary>Booking history</summary>${b.changes.map((e) => `<p class="small">${esc(compactDate(e.date))} · ${esc(e.type)} · ${esc(e.note || "")} · total ${money(e.total)}${e.fee ? " · final cost " + money(e.fee) : ""}</p>`).join("")}${t.transactions
       .filter((x) => x.bookingId === b.id)
       .map(
         (x) =>
-          `<p class="small">${esc(x.date)} · ${esc(x.note)} · ${money(x.base)}</p>`,
+          `<p class="small">${esc(compactDate(x.date))} · ${esc(x.note)} · ${money(x.base)}</p>`,
       )
       .join("")}</details>`,
   );
@@ -412,6 +421,12 @@ function bookingForm(id, mode) {
           ? "New agreed total in " + t.currency
           : "Final cancellation cost in " + t.currency;
       $("#booking-rate").disabled = !payment || same;
+      $("#booking-rate-row").hidden = same;
+      $('label[for="booking-rate"]').textContent = "1 " + $("#booking-currency").value + " in " + t.currency;
+      $('label[for="booking-rate-inverse"]').textContent = "or: 1 " + t.currency + " in " + $("#booking-currency").value;
+      if (document.activeElement !== $("#booking-rate-inverse")) $("#booking-rate-inverse").value = Number($("#booking-rate").value) > 0 ? Number((1 / Number($("#booking-rate").value)).toPrecision(6)) : "";
+      $("#booking-note").required = !payment;
+      $('label[for="booking-note"]').textContent = payment ? "Note · optional" : "Reason or note";
       if (same) $("#booking-rate").value = 1;
       $("#booking-conversion").textContent =
         "Recorded planning amount: " +
@@ -423,7 +438,13 @@ function bookingForm(id, mode) {
         );
     };
     $("#booking-mode").onchange = fxUpdate;
+    $("#booking-rate-inverse").oninput = () => {
+      const perUnit = Number($("#booking-rate-inverse").value);
+      $("#booking-rate").value = perUnit > 0 ? Number((1 / perUnit).toPrecision(10)) : "";
+      try { fxUpdate(); } catch {}
+    };
     $("#booking-currency").onchange = () => {
+      if ($("#booking-mode").value === "pay" && Number($("#booking-amount").value) === st.unpaid / 100) $("#booking-amount").value = ""; // the open amount is in the trip's currency
       $("#booking-rate").value =
         $("#booking-currency").value === t.currency
           ? 1
@@ -454,10 +475,11 @@ function bookingForm(id, mode) {
     $("#booking-action").onsubmit = (e) => {
       e.preventDefault();
       action(async () => {
-        const mode = $("#booking-mode").value,
+        let mode = $("#booking-mode").value,
           amount = cents($("#booking-amount").value),
           date = $("#booking-action-date").value,
           note = $("#booking-note").value.trim();
+        if (!note && ["pay", "refund"].includes(mode)) note = mode === "pay" ? "Payment" : "Refund";
         if (!note) throw Error("Enter a reason.");
         await change((n) => {
           const tr = n.trips.find((x) => x.id === t.id),
@@ -493,6 +515,7 @@ function bookingForm(id, mode) {
       });
     };
   $("#booking-mode").value = mode;
+  if (mode === "pay" && !$("#booking-amount").value && st.unpaid > 0) $("#booking-amount").value = st.unpaid / 100;
   $("#booking-mode").dispatchEvent(new Event("change"));
 
 }
@@ -511,22 +534,22 @@ function render() {
   if (!t) {
     $("#main").innerHTML =
       fundCard() +
-      `<div class="empty"><div class="eyebrow">A little planning. More exploring.</div><h1>Your next trip,<br>within reach.</h1><p>Start with your shared travel fund, then allocate money to China, Japan, or your next destination.</p><button data-action="new-trip">Plan a trip</button><button class="link" data-action="import">Restore a backup</button></div>`;
+      `<div class="empty"><div class="eyebrow">A little planning. More exploring.</div><h1>Your next trip,<br>within reach.</h1>${safariTab ? `<p class="notice">${safariNote}</p>` : ""}<p>Give each new trip its own money, budgets and spending history.</p><button data-action="new-trip">Plan a trip</button><button class="link" data-action="import">Restore a backup</button></div>`;
     return;
   }
   const date = today(),
     s = safeSummary(state, t, date);
   if (tab === "today") {
     if(t.closed||s.status==="Completed"){renderCompletedTrip(t,s);return;}
-    if(state.coordination&&s.status==="Upcoming"){renderUpcomingTrip(t,s);return;}
+    if(s.fixed&&s.status==="Upcoming"){renderUpcomingTrip(t,s);return;}
     const hero=dailyHero(s),over=Math.max(0,s.spent-s.allowance), progress=dailyProgress(s),outlook=dailyOutlook(state,state.active,date,{instant:Date.now()});
     const due=t.bookings.filter(b=>!b.cancelled&&bookingStatus(t,b).unpaid>0).sort((a,b)=>(a.dueDate||a.serviceDate||'').localeCompare(b.dueDate||b.serviceDate||''))[0];
-    $("#main").innerHTML=`<div class="row"><h1>${esc(t.name)}</h1><span class="pill">${s.status}</span></div><p class="sub">${s.days} travel days remaining · ${esc(date)}</p><section class="hero ${hero.kind==='over'?'hero-over':''}"><div class="daily-heading"><span>Daily budget <span class="mode-label">${s.fixed?'Fixed':'Rolling'}</span></span><button class="hero-detail" data-action="daily-detail" aria-label="Today’s spending details">›</button></div><div class="eyebrow">${esc(hero.kind==='normal'?'Available today':hero.label)}</div><div class="amount">${money(hero.amount)}<span class="amount-suffix">${esc(hero.suffix)}</span></div><div class="row daily-totals"><span class="spent-today"><span>Spent today</span><strong>${money(s.spent)}</strong></span><span><span>${s.fixed?'Planned daily limit':'Today’s allowance'}</span><strong>${money(s.allowance)}</strong></span></div><div class="progress daily-progress progress-${progress.tone}" role="progressbar" aria-label="Daily allowance used" aria-valuenow="${progress.percent}" aria-valuemin="0" aria-valuemax="100" aria-valuetext="${esc(progress.text)}"><span style="width:${progress.percent}%"></span></div>${hero.kind==='over'?'':`<p class="progress-caption">${esc(progress.text)}</p>`}<div class="daily-fund-row"><span>Daily spending left · entire trip</span><strong class="${outlook.dailyRemaining<0?'negative':''}">${money(outlook.dailyRemaining)}</strong></div><div class="row hero-tomorrow ${s.shortfall?'projection-unfunded':'projection-funded'}"><span>${s.fixed?"Tomorrow · planned limit":"Tomorrow · projection"}</span><strong>${s.tomorrow===null?"No next travel day":money(Math.max(0,s.tomorrow))}</strong></div></section>${over&&!(s.fixed&&s.shortfall)?`<p class="small overspend-explanation">${s.fixed?(s.shortfall?'Your daily limit stays fixed. Choose available money or savings to fund the gap.':'Future daily limits remain funded. The normal limit stays fixed.'):'Tomorrow’s projection assumes no more daily spending today.'}</p>`:''}<button class="primary" data-action="expense" ${!t.included||t.closed?'disabled':''}>＋ Add expense</button>${s.fixed?`${t.closed?'<p class="notice">This trip is archived. Budgets and savings are preserved.</p><button class="quiet" data-action="reopen-fixed">Reopen to correct a record</button>':''}<button class="card savings-card detail-card" data-action="savings"><span class="eyebrow">Saved from daily spending</span><strong class="fund-amount">${money(s.fixed.savingsAvailable)}</strong><span class="small">View savings & distribution ›</span></button>${s.fixed.clock?.review?'<button class="notice negative detail-card" data-action="clock-review">Review travel clock before releasing more savings ›</button>':''}`:''}${s.needsSetup?'<p class="notice">Set up recorded money or choose a live trip to calculate spending.</p>':''}<div class="daily-tools"><button class="link" data-action="spending-preview">Spending preview ›</button><button class="link" data-action="budget-settings">Budget settings ›</button></div>${outlook.gap?`<button class="notice negative detail-card" data-action="${s.fixed?'fixed-transfer':'adjust'}">Future daily limits need funding: ${money(outlook.gap)}. Review funding ›</button>`:''}${outlook.clockReview?'<button class="notice negative detail-card" data-action="clock-review">Review travel clock ›</button>':''}<div class="row"><h2>Reserved money</h2><button class="link" data-tab="trip">Trip details</button></div><div class="pool-strip">${['hotels','transport','emergency'].map(p=>reserveCard({pool:p,label:names[p],amountText:money(Math.abs(s.fixed?fixedPoolData(p).remaining:balance(t,p))),negative:(s.fixed?fixedPoolData(p).remaining:balance(t,p))<0,spentText:money(s.fixed?fixedPoolData(p).paid:spent(t,p)),assignedText:money(s.fixed?fixedPoolData(p).allocation:poolBudget(t,p)),spent:s.fixed?fixedPoolData(p).paid:spent(t,p),assigned:s.fixed?fixedPoolData(p).allocation:poolBudget(t,p),unpaidText:commitment(t,p)?money(commitment(t,p)):''})).join('')}</div>${due?`<button class="booking-card upcoming-card" data-action="booking" data-id="${esc(due.id)}"><span class="eyebrow">Payment due</span><div class="row"><strong>${esc(due.name)}</strong><strong>${money(bookingStatus(t,due).unpaid)}</strong></div><span class="small">${esc(due.dueDate||due.serviceDate||'Date not recorded')} · View booking ›</span></button>`:''}${fundCard()}${state.backupNeeded?'<button class="link" data-tab="settings">Back up changes ›</button>':''}<section class="section"><div class="row"><h2>Recent purchases</h2><button class="link" data-tab="history">See all</button></div>${entries(recentTransactions(t).slice(0,4))}</section>`;
+    $("#main").innerHTML=`<div class="row"><h1>${esc(t.name)}</h1><span class="pill">${s.status}</span></div><p class="sub">${s.days} travel days ${s.status==="Upcoming"?"":"remaining "}· ${s.status==="Upcoming"?tripDates(t):esc(compactDate(date))}</p><section class="hero ${hero.kind==='over'?'hero-over':''}"><div class="daily-heading"><span>Daily budget <span class="mode-label">${s.fixed?'Fixed':'Rolling'}</span></span><button class="hero-detail" data-action="daily-detail" aria-label="Today’s spending details">›</button></div><div class="eyebrow">${esc(hero.kind==='normal'?'Available today':hero.label)}</div><div class="amount">${money(hero.amount)}<span class="amount-suffix">${esc(hero.suffix)}</span></div><div class="row daily-totals"><span class="spent-today"><span>Spent today</span><strong>${money(s.spent)}</strong></span><span><span>${s.fixed?'Planned daily limit':'Today’s allowance'}</span><strong>${money(s.allowance)}</strong></span></div><div class="progress daily-progress progress-${progress.tone}" role="progressbar" aria-label="Daily allowance used" aria-valuenow="${progress.percent}" aria-valuemin="0" aria-valuemax="100" aria-valuetext="${esc(progress.text)}"><span style="width:${progress.percent}%"></span></div>${hero.kind==='over'?'':`<p class="progress-caption">${esc(progress.text)}</p>`}<div class="daily-fund-row"><span>Daily spending left · entire trip</span><strong class="${outlook.dailyRemaining<0?'negative':''}">${money(outlook.dailyRemaining)}</strong></div><div ${s.status==='Upcoming'?'hidden':''} class="row hero-tomorrow ${s.shortfall?'projection-unfunded':'projection-funded'}"><span>${s.fixed?"Tomorrow · planned limit":"Tomorrow · projection"}</span><strong>${s.tomorrow===null?"No next travel day":money(Math.max(0,s.tomorrow))}</strong></div></section>${over&&!(s.fixed&&s.shortfall)?`<p class="small overspend-explanation">${s.fixed?(s.shortfall?'Your daily limit stays fixed. Choose available money or savings to fund the gap.':'Future daily limits remain funded. The normal limit stays fixed.'):'Tomorrow’s projection assumes no more daily spending today.'}</p>`:''}<button class="primary" data-action="expense" ${!t.included||t.closed?'disabled':''}>＋ Add expense</button>${s.fixed?`${t.closed?'<p class="notice">This trip is archived. Budgets and savings are preserved.</p><button class="quiet" data-action="reopen-fixed">Reopen to correct a record</button>':''}<button class="card savings-card detail-card" data-action="savings"><span class="eyebrow">Saved from daily spending</span><strong class="fund-amount">${money(s.fixed.savingsAvailable)}</strong><span class="small">View savings & distribution ›</span></button>${s.fixed.clock?.review?'<button class="notice negative detail-card" data-action="clock-review">Review travel clock before releasing more savings ›</button>':''}`:''}${s.needsSetup?'<p class="notice">Set up recorded money or choose a live trip to calculate spending.</p>':''}<div class="daily-tools"><button class="link" data-action="spending-preview">Spending preview ›</button><button class="link" data-action="budget-settings">Budget settings ›</button></div>${outlook.gap?`<button class="notice negative detail-card" data-action="${s.fixed?'fixed-transfer':'adjust'}">Future daily limits need funding: ${money(outlook.gap)}. Review funding ›</button>`:''}${outlook.clockReview?'<button class="notice negative detail-card" data-action="clock-review">Review travel clock ›</button>':''}<div class="row"><h2>Reserved money</h2><button class="link" data-tab="trip">Trip details</button></div><div class="pool-strip">${['hotels','transport','emergency'].map(p=>reserveCard({pool:p,label:names[p],amountText:money(Math.abs(s.fixed?fixedPoolData(p).remaining:balance(t,p))),negative:(s.fixed?fixedPoolData(p).remaining:balance(t,p))<0,spentText:money(s.fixed?fixedPoolData(p).paid:spent(t,p)),assignedText:money(s.fixed?fixedPoolData(p).allocation:poolBudget(t,p)),spent:s.fixed?fixedPoolData(p).paid:spent(t,p),assigned:s.fixed?fixedPoolData(p).allocation:poolBudget(t,p),unpaidText:commitment(t,p)?money(commitment(t,p)):''})).join('')}</div>${due?`<button class="booking-card upcoming-card" data-action="booking" data-id="${esc(due.id)}"><span class="eyebrow">Payment due</span><div class="row"><strong>${esc(due.name)}</strong><strong>${money(bookingStatus(t,due).unpaid)}</strong></div><span class="small">${esc(compactDate(due.dueDate||due.serviceDate))} · View booking ›</span></button>`:''}${fundCard()}${state.backupNeeded?'<button class="link" data-tab="settings">Back up changes ›</button>':''}<section class="section"><div class="row"><h2>Recent purchases</h2><button class="link" data-tab="history">See all</button></div>${entries(recentTransactions(t).slice(0,4))}</section>`;
   } else if (tab === "history") {
     renderHistory();
   } else {
     $("#main").innerHTML =
-      `${fundCard()}<div class="eyebrow">Trip overview · ${t.closed ? "Closed" : t.dateCertainty || "Dates recorded"}</div><h1>${esc(t.name)}</h1><p class="sub">${esc(t.start)} → ${esc(t.end)} · ${esc(t.currency)}<br>${esc(t.zone)}</p><div class="row"><h2>Trip budget</h2><button class="quiet" data-action="${t.closed&&state.fixedBudget?'reopen-fixed':'adjust'}">${t.closed&&state.fixedBudget?'Reopen to adjust':'Adjust budget'}</button></div><div class="notice">Plans are separate from actual money. Safe daily spending protects other trips, emergency funds, and unpaid commitments.</div>${POOLS.map(
+      `${fundCard()}<div class="eyebrow">Trip overview · ${t.closed ? "Closed" : t.dateCertainty || "Dates recorded"}</div><h1>${esc(t.name)}</h1><p class="sub">${tripDates(t)} · ${esc(t.currency)}<br>${esc(t.zone)}</p><div class="row"><h2>Trip budget</h2><button class="quiet" data-action="${t.closed&&state.fixedBudget?'reopen-fixed':'adjust'}">${t.closed&&state.fixedBudget?'Reopen to adjust':'Adjust budget'}</button></div><div class="notice">Plans are separate from actual money. Safe daily spending protects other trips, emergency funds, and unpaid commitments.</div>${POOLS.map(
         (p) => {
           const b = state.fixedBudget?fixedView().balances[p]:balance(t, p),
             total = state.fixedBudget ? fixedPoolData(p).allocation :
@@ -538,14 +561,14 @@ function render() {
         },
       ).join(
         "",
-      )}<div class="actions"><button class="quiet" data-action="settings">Trip settings</button><button class="quiet" data-action="bookings">Add an upcoming bill</button></div>${bookingCards()}<button class="link" data-action="reserve" ${state.fixedBudget?'hidden':''}>Other unpaid commitments · advanced</button>${t.included && !t.closed ? '<button class="link" data-action="close-trip">Close trip & review unused allocations</button>' : ''}<details class="section"><summary>Budget moves & changes</summary>${
+      )}<div class="actions"><button class="quiet" data-action="settings">Trip settings</button>${state.fixedBudget && t.included && !t.closed ? '<button class="quiet" data-action="rename-trip">Rename trip</button>' : ""}<button class="quiet" data-action="bookings">Add an upcoming bill</button></div>${bookingCards()}<button class="link" data-action="reserve" ${state.fixedBudget?'hidden':''}>Other unpaid commitments · advanced</button>${t.included && !t.closed ? '<button class="link" data-action="close-trip">Close trip & review unused allocations</button>' : ''}<details class="section"><summary>Budget moves & changes</summary>${
         t.adjustments.length
           ? t.adjustments
               .slice()
               .reverse()
               .map(
                 (a) =>
-                  `<p class="adjustments">${esc(a.date)} · ${names[a.pool]} · ${money(a.amount)}<br>${esc(a.note)}</p>`,
+                  `<p class="adjustments">${esc(compactDate(a.date))} · ${names[a.pool]} · ${money(a.amount)}<br>${esc(a.note)}</p>`,
               )
               .join("")
           : '<p class="small">Changes made during your trip will appear here.</p>'
@@ -556,11 +579,11 @@ function render() {
               .reverse()
               .map(
                 (e) =>
-                  `<p class="small">${esc(e.date)} · ${esc(e.type)}${e.note ? "<br>" + esc(e.note) : ""}${e.type === "dates/settings" ? "<br>" + esc(e.before.start) + " → " + esc(e.before.end) + " changed to " + esc(e.after.start) + " → " + esc(e.after.end) : e.before?.base !== undefined ? "<br>Earlier: " + money(e.before.base) + " · " + esc(e.before.note || e.before.category) + (e.after ? "<br>Revised: " + money(e.after.base) + " · " + esc(e.after.note || e.after.category) : "") : ""}</p>`,
+                  `<p class="small">${esc(compactDate(e.date))} · ${esc(e.type)}${e.note ? "<br>" + esc(e.note) : ""}${e.type === "dates/settings" ? "<br>" + esc(compactDate(e.before.start)) + " → " + esc(compactDate(e.before.end)) + " changed to " + esc(compactDate(e.after.start)) + " → " + esc(compactDate(e.after.end)) : e.before?.base !== undefined ? "<br>Earlier: " + money(e.before.base) + " · " + esc(e.before.note || e.before.category) + (e.after ? "<br>Revised: " + money(e.after.base) + " · " + esc(e.after.note || e.after.category) : "") : ""}</p>`,
               )
               .join("")
           : '<p class="small">No expense or date corrections recorded.</p>'
-      }</details>${state.fixedBudget?`<button class="card savings-card detail-card" data-action="savings">Savings & budget moves ›</button><details class="card"><summary>Daily plan & clock history</summary>${(fixedContext().plan.audit||[]).slice().reverse().map(a=>`<p class="small">${esc(a.date)} · ${esc(a.type)}${a.effectiveDate?' · effective '+esc(a.effectiveDate):''}${a.amount!==undefined?' · '+money(a.amount):''}<br>${esc(a.reason||'')}</p>`).join('')||'<p class="small">No daily plan or clock changes recorded.</p>'}</details>`:''}<button class="link" data-tab="settings">Backups & recovery in Settings →</button><p class="small">Private by design. No financial records are sent to a server. Clearing website data can remove records. Keep a backup outside the app.</p>`;
+      }</details>${state.fixedBudget?`<button class="card savings-card detail-card" data-action="savings">Savings & budget moves ›</button><details class="card"><summary>Daily plan & clock history</summary>${(fixedContext().plan.audit||[]).slice().reverse().map(a=>`<p class="small">${esc(compactDate(a.date))} · ${esc(a.type)}${a.effectiveDate?' · effective '+esc(a.effectiveDate):''}${a.amount!==undefined?' · '+money(a.amount):''}<br>${esc(a.reason||'')}</p>`).join('')||'<p class="small">No daily plan or clock changes recorded.</p>'}</details>`:''}<button class="link" data-tab="settings">Backups & recovery in Settings →</button><p class="small">Private by design. No financial records are sent to a server. Clearing website data can remove records. Keep a backup outside the app.</p>`;
   }
 }
 function renderEntries() {
@@ -580,104 +603,47 @@ function renderHistory(){
  $("#main").innerHTML=`<div class="row"><h1>History</h1>${selectedTrip?.included===false?(reference?.notebook?`<button class="quiet" data-action="reference-view" data-id="${esc(reference.id)}">Reference details</button>`:'<span class="pill">Read-only reference</span>'):`<button data-action="${state.fixedBudget&&trip()?.closed?'reopen-fixed':'expense'}">${state.fixedBudget&&trip()?.closed?'Reopen for correction':'＋ Add'}</button>`}</div>${selectedTrip?.included===false?'<p class="sub">Read-only reference · excluded from live money</p>':''}<div class="toolbar"><input id="search" aria-label="Search purchases" placeholder="Search purchases" value="${esc(query)}"><select id="history-trip" aria-label="Filter by trip"><option value="">All live trips</option>${state.trips.map(t=>`<option value="${esc(t.id)}" ${selected===t.id?'selected':''}>${esc(t.name)}${t.included?'':' · Reference'}</option>`).join('')}</select><select id="history-category" aria-label="Filter by purchase category"><option value="">All categories</option>${options(categories,historyFilter.category)}</select><select id="pool-filter" aria-label="Filter funding budget"><option value="">All funding budgets</option>${options(state.fixedBudget?ENVELOPES:POOLS,filter)}</select></div><div class="history-presets"><button class="quiet" data-action="history-range" data-days="1">Today</button><button class="quiet" data-action="history-range" data-days="7">Last 7 days</button><button class="quiet" data-action="history-range" data-days="0">All dates</button></div><details class="history-dates"><summary>Date range</summary><div class="grid">${field('history-from','From',historyFilter.from,'date')}${field('history-to','Through',historyFilter.to,'date')}</div></details><div id="history-summary"></div><div id="entries"></div><button class="link" data-tab="trip">View budget moves & changes →</button>`;
  if(selected==='')$("#history-trip").value='';renderEntries();
 }
-function tripForm(edit = false) {
-  if(state.fixedBudget){fixedPlanForm();return;}
-  if (edit && !trip().included)
-    throw Error("Reference settings are read-only.");
-  if (!edit && !state.fund.initialized) {
-    fundForm();
-    return;
-  }
-  const t = edit ? trip() : null;
-  const firstFixedPlan=!edit&&!state.trips.some(x=>x.included);
-  const d = dateInZone(t?.zone || "Asia/Shanghai");
-  modal(
-    `<h2>${edit ? "Trip settings" : "Where to next?"}</h2><form id="trip-form">${field("name", "Trip name / destination", t?.name || "", "text", 'required maxlength="100" placeholder="China summer trip"')}<div class="grid"><div>${dateField("start", "First day", t?.start || d)}</div><div>${dateField("end", "Last day", t?.end || d)}</div></div><label for="date-certainty">Travel dates</label><select id="date-certainty">${options(["estimated","confirmed"],t?.dateCertainty||"estimated")}</select><p class="small">Estimated dates give provisional allowances. You can change them without deleting expenses.</p>${edit ? "" : field("trip-allocation","Trip allocation in " + state.fund.currency,"0","number",'required min="0" step="0.01" inputmode="decimal"')}<label for="destination-zone">Travel time zone</label><select id="destination-zone"><option value="Asia/Shanghai">China · Shanghai time</option><option value="Asia/Tokyo">Japan · Tokyo time</option><option value="Asia/Hong_Kong">Hong Kong</option><option value="America/Los_Angeles">Los Angeles</option><option value="custom">Other city / time zone</option></select><p class="small">Your trip name can be any destination. This time zone controls when a travel day ends; it is not a city restriction.</p><label for="currency">Planning currency</label><select id="currency" ${edit ? "disabled" : ""}>${options(edit ? currencies : [state.fund.currency], t?.currency || state.fund.currency)}</select>${field("zone", "Trip time zone", t?.zone || "Asia/Shanghai", "text", 'required placeholder="Europe/Paris" list="travel-zone-options"')}<p class="small">${edit ? "Planning currency stays fixed to preserve recorded conversions." : "New plans use your shared fund currency. Purchases can use local currencies."}</p>${edit ? "" : `<div class="grid">${POOLS.map((p) => `<div>${field(p, names[p] + " budget", "0", "number", 'required min="0" step="0.01" inputmode="decimal"')}</div>`).join("")}</div>`}<p class="notice" id="distribution-preview"></p>${firstFixedPlan?'<label class="check-label"><input id="new-fixed-mode" type="checkbox" checked>Use a fixed daily limit and save unused daily money.</label><p class="small">The daily budget is divided across the travel days to set the starting limit. Tomorrow’s limit will not grow automatically. A complete V3 backup preserves the plan; older app versions cannot edit it. After setup, shared multi-trip planning is available in Settings.</p>':''}${footer(edit ? "Save settings" : "Create trip")}</form>`,
-  );
-  const zoneSelect=$("#destination-zone"), zoneInput=$("#zone");
-  zoneSelect.value=[...zoneSelect.options].some(o=>o.value===zoneInput.value)?zoneInput.value:"custom";
-  const zoneUpdate=()=>{const custom=zoneSelect.value==="custom";zoneInput.hidden=!custom;document.querySelector('label[for="zone"]').hidden=!custom;if(!custom)zoneInput.value=zoneSelect.value;};
-  zoneSelect.onchange=zoneUpdate;zoneUpdate();
-  const distribution=()=>{
-    if(edit){$("#distribution-preview").textContent="Change allocations from Adjust budget; settings preserve your recorded original daily target.";return;}
-    const total=cents($("#trip-allocation").value||0), sum=POOLS.reduce((v,p)=>v+cents($("#"+p).value||0),0);
-    $("#distribution-preview").textContent="Allocated " + money(total,state.fund.currency) + " · Distributed " + money(sum,state.fund.currency) + (total===sum?" · Balanced":" · Difference "+money(total-sum,state.fund.currency));
-  };
-  if(!edit){const allocate=()=>{try{$("#daily").value=Math.max(0,cents($("#trip-allocation").value||0)-["hotels","transport","emergency"].reduce((v,p)=>v+cents($("#"+p).value||0),0))/100;distribution();}catch{}};$("#trip-allocation").oninput=allocate;for(const p of ["hotels","transport","emergency"])$("#"+p).oninput=allocate;$("#daily").oninput=distribution;}
-  distribution();
-  if(edit){const note=document.createElement('p');note.className='notice';note.textContent='Changing dates or time zone may change the current travel day and future daily amounts. Existing purchase dates stay unchanged.';$('#trip-form').append(note);}
-  $('#zone').insertAdjacentHTML('afterend',travelZoneOptions());
-  $("#trip-form").onsubmit = async (e) => {
+function renameTripForm() {
+  const t = trip();
+  modal(`<h2>Rename trip</h2><form id="rename-trip-form">${field("new-name", "Trip name", t.name, "text", 'required maxlength="100"')}${footer("Save name")}</form>`);
+  $("#rename-trip-form").onsubmit = e => {
     e.preventDefault();
-    await action(async () => {
-      const name = $("#name").value.trim(),
-        start = $("#start").value,
-        end = $("#end").value,
-        zone = $("#zone").value.trim();
+    action(async () => {
+      const name = $("#new-name").value.trim();
       if (!name) throw Error("Enter a trip name.");
-      new Intl.DateTimeFormat("en", { timeZone: zone });
-      if (dayNumber(end) < dayNumber(start))
-        throw Error("Last day must follow the first day.");
-
-      await change((n) => {
-        if (edit) {
-          const tr = n.trips.find((x) => x.id === t.id);
-          tr.changes.push({
-            id: uid(),
-            date: today(),
-            type: "dates/settings",
-            before: {
-              name: tr.name,
-              start: tr.start,
-              end: tr.end,
-              zone: tr.zone,
-              dateCertainty: tr.dateCertainty,
-            },
-            after: { name, start, end, zone, dateCertainty: $("#date-certainty").value },
-          });
-          Object.assign(
-            n.trips.find((x) => x.id === t.id),
-            { name, start, end, zone, dateCertainty: $("#date-certainty").value },
-          );
-        } else {
-          const id = uid();
-          const total = POOLS.reduce((v, p) => v + cents($("#" + p).value), 0);
-          if(total!==cents($("#trip-allocation").value)) throw Error("Budget distribution must equal the trip allocation.");
-          if (!n.fund.initialized)
-            throw Error("Set up the actual travel fund first.");
-          if (total > Math.max(0, fundStats(n).unallocated))
-            throw Error("Trip budgets exceed unallocated actual money.");
-          n.trips.push({
-            id,
-            name,
-            start,
-            end,
-            zone,
-            currency: $("#currency").value,
-            budgets: Object.fromEntries(
-              POOLS.map((p) => [p, cents($("#" + p).value)]),
-            ),
-            included: true,
-            fundRate: 1,
-            dateCertainty: $("#date-certainty").value,
-            originalTarget: Math.floor(
-              cents($("#daily").value) /
-                (dayNumber(end) - dayNumber(start) + 1),
-            ),
-            bookings: [],
-            changes: [],
-            reserved: {},
-            adjustments: [],
-            transactions: [],
-            rates: { [$("#currency").value]: 1 },
-            expenseCurrency: $("#currency").value,
-          });
-          n.active = id;
-          if(firstFixedPlan&&$("#new-fixed-mode").checked){const tr=n.trips.find(x=>x.id===id),current=dateInZone(zone);Object.assign(n,activateFixedBudget(n,{tripId:id,start:start>current?start:current,target:tr.originalTarget,asOf:current}));}
-        }
+      await change(n => {
+        n.trips.find(x => x.id === t.id).name = name;
+        const planned = n.coordination?.book.trips.find(x => x.id === t.id);
+        if (planned) planned.name = name;
       });
       close();
-      toast(edit ? "Trip updated" : "Your trip is ready");
+      toast("Trip renamed");
+    });
+  };
+}
+function tripForm() {
+  if (state.fixedBudget) { fixedPlanForm(); return; }
+  const t = trip();
+  if (!t.included) throw Error("Reference settings are read-only.");
+  modal(`<h2>Trip settings</h2><form id="trip-form">${field("name","Trip name",t.name,"text",'required maxlength="100"')}<div class="grid"><div>${dateField("start","First day",t.start)}</div><div>${dateField("end","Last day",t.end)}</div></div><label for="date-certainty">Travel dates</label><select id="date-certainty">${options(["estimated","confirmed"],t.dateCertainty || "estimated")}</select>${field("zone","Trip time zone",t.zone,"text",'required list="travel-zone-options"')}${travelZoneOptions()}<p class="small">Changing dates or time zone can change future daily amounts. Existing purchase dates stay the same.</p>${footer("Save settings")}</form>`);
+  $("#trip-form").onsubmit = e => {
+    e.preventDefault();
+    action(async () => {
+      const after = {
+        name: $("#name").value.trim(), start: $("#start").value, end: $("#end").value,
+        zone: $("#zone").value.trim(), dateCertainty: $("#date-certainty").value,
+      };
+      if (!after.name) throw Error("Enter a trip name.");
+      dateInZone(after.zone);
+      if (dayNumber(after.end) < dayNumber(after.start)) throw Error("Last day must be on or after the first day.");
+      await change(n => {
+        const tr = n.trips.find(x => x.id === t.id);
+        const before = Object.fromEntries(Object.keys(after).map(key => [key, tr[key]]));
+        tr.changes.push({ id: uid(), date: today(), type: "dates/settings", before, after });
+        Object.assign(tr, after);
+      });
+      close();
+      toast("Trip updated");
     });
   };
 }
@@ -697,7 +663,8 @@ function expenseForm(id) {
     defDate = today();
   const initialCurrency = old?.currency || t.expenseCurrency || t.currency;
   const initialRate = old?.rate ?? (initialCurrency === t.currency ? 1 : t.rates?.[initialCurrency] ?? "");
-  modal(`<h2>${old ? "Edit expense" : "Add expense"}</h2><form id="expense-form" data-draft-key="expense-${esc(id || 'new')}"><div class="grid"><div>${field("amount","Cost",old?Math.abs(old.amount)/100:"","number",'required min="0.01" step="0.01" inputmode="decimal" autofocus')}</div><div><label for="expense-currency">Currency</label><select id="expense-currency">${options(currencies,initialCurrency)}</select></div></div><p class="small" id="conversion"></p><label for="category">Category</label><select id="category">${expenseCategoryOptions(old?.category||"Food & drink")}</select><p class="field-hint" id="category-hint">Describes the purchase. Pay from selects its budget.</p><details id="expense-budget-options"><summary id="expense-budget-summary"></summary>${state.fixedBudget?`<label for="funding-source">Budget</label><select id="funding-source">${options(ENVELOPES,old?.fundingSource||old?.pool||'daily')}</select>`:''}<label for="pool" ${state.fixedBudget?'hidden':''}>Budget</label><select id="pool" ${state.fixedBudget?'hidden':''}>${options(POOLS,old?.pool||"daily")}</select></details><p id="expense-balance-preview" class="small" role="status"></p><label id="expense-reserve-ack-label" class="check-label" hidden><input id="expense-reserve-ack" type="checkbox">I choose to spend from this reserve.</label><details id="expense-cover"><summary id="expense-transfer-title">Move money into this budget</summary><p class="small">The move and expense save together. Money reserved for unpaid bookings stays protected.</p><label for="expense-cover-from">Transfer from</label><select id="expense-cover-from"><option value="">No transfer · purchase only</option>${options(state.fixedBudget?ENVELOPES:['unassigned',...POOLS], '')}</select>${field('expense-cover-amount','Amount to move · '+t.currency,'','number','min="0.01" step="0.01" inputmode="decimal"')}<label id="expense-cover-emergency-label" class="check-label" hidden><input id="expense-cover-emergency" type="checkbox">I choose to reduce my emergency reserve.</label></details><div id="booking-suggestion" hidden><label for="expense-booking">Pay an existing booking?</label><select id="expense-booking"><option value="">Separate purchase · not a booking payment</option>${t.bookings.filter(b=>!b.cancelled).map(b=>`<option value="${esc(b.id)}" data-pool="${b.pool}">${esc(b.name)} · ${money(bookingStatus(t,b).unpaid)} unpaid</option>`).join('')}</select><p class="small">Choose the booking to reduce its unpaid balance exactly once.</p></div><details id="expense-advanced" ${old?.amount<0 || !initialRate ? 'open':''}><summary>Date, notes, exchange rate & refunds</summary><label for="kind">Record type</label><select id="kind"><option value="expense">Expense</option><option value="refund" ${old?.amount<0?'selected':''}>Refund received</option></select><div id="refund-options" hidden><label for="refund-original">Original expense</label><select id="refund-original"><option value="">Choose original expense</option>${t.transactions.filter(x=>x.base>0&&!x.bookingId&&x.id!==id).map(x=>`<option value="${esc(x.id)}" ${old?.refundOf===x.id?'selected':''}>${esc(x.date)} · ${esc(x.category)} · ${money(x.base)}</option>`).join('')}</select><label class="check-label"><input id="unmatched-credit" type="checkbox" ${old?.unmatchedCredit?'checked':''}>This is an unmatched credit actually received</label><p class="small">Pending refunds do not increase your money.</p></div>${dateField("date","Date",old?.date||defDate)}${field("rate","1 expense currency in " + t.currency,initialRate,"number",'required min="0.000001" max="1000000" step="any" inputmode="decimal"')}${field("note","What did you buy? · optional",old?.note||"","text",'maxlength="1000"')}</details><div class="expense-save">${footer(old?"Save changes":"Save expense")}</div>${old?`<button type="button" class="danger" data-action="delete-expense" data-id="${esc(id)}">Delete expense</button>`:''}</form>`);
+  modal(`<h2>${old ? "Edit expense" : "Add expense"}</h2><form id="expense-form" data-draft-key="expense-${esc(id || 'new')}"><div class="grid"><div>${field("amount","Cost",old?Math.abs(old.amount)/100:"","number",'required min="0.01" step="0.01" inputmode="decimal" autofocus')}</div><div><label for="expense-currency">Currency</label><select id="expense-currency">${options(currencies,initialCurrency)}</select></div></div><p class="small" id="conversion"></p><label for="category">Category</label><select id="category">${expenseCategoryOptions(old?.category||"Food & drink")}</select><p class="field-hint" id="category-hint">Describes the purchase. Pay from selects its budget.</p><details id="expense-budget-options"><summary id="expense-budget-summary"></summary>${state.fixedBudget?`<label for="funding-source">Budget</label><select id="funding-source">${options(ENVELOPES,old?.fundingSource||old?.pool||'daily')}</select>`:''}<label for="pool" ${state.fixedBudget?'hidden':''}>Budget</label><select id="pool" ${state.fixedBudget?'hidden':''}>${options(POOLS,old?.pool||"daily")}</select></details><p id="expense-balance-preview" class="small" role="status"></p><label id="expense-reserve-ack-label" class="check-label" hidden><input id="expense-reserve-ack" type="checkbox">I choose to spend from this reserve.</label><details id="expense-cover"><summary id="expense-transfer-title">Move money into this budget</summary><p class="small">The move and expense save together. Money reserved for unpaid bookings stays protected.</p><label for="expense-cover-from">Transfer from</label><select id="expense-cover-from"><option value="">No transfer · purchase only</option>${options(state.fixedBudget?ENVELOPES:['unassigned',...POOLS], '')}</select>${field('expense-cover-amount','Amount to move · '+t.currency,'','number','min="0.01" step="0.01" inputmode="decimal"')}<label id="expense-cover-emergency-label" class="check-label" hidden><input id="expense-cover-emergency" type="checkbox">I choose to reduce my emergency reserve.</label></details><div id="booking-suggestion" hidden><label for="expense-booking">Pay an existing booking?</label><select id="expense-booking"><option value="">Separate purchase · not a booking payment</option>${t.bookings.filter(b=>!b.cancelled).map(b=>`<option value="${esc(b.id)}" data-pool="${b.pool}">${esc(b.name)} · ${money(bookingStatus(t,b).unpaid)} unpaid</option>`).join('')}</select><p class="small">Choose the booking to reduce its unpaid balance exactly once.</p></div><details id="expense-advanced" ${old?.amount<0 || !initialRate ? 'open':''}><summary>Date, notes, exchange rate & refunds</summary><label for="kind">Record type</label><select id="kind"><option value="expense">Expense</option><option value="refund" ${old?.amount<0?'selected':''}>Refund received</option></select><div id="refund-options" hidden><label for="refund-original">Original expense</label><select id="refund-original"><option value="">Choose original expense</option>${t.transactions.filter(x=>x.base>0&&!x.bookingId&&x.id!==id).map(x=>`<option value="${esc(x.id)}" ${old?.refundOf===x.id?'selected':''}>${esc(compactDate(x.date))} · ${esc(x.category)} · ${money(x.base)}</option>`).join('')}</select><label class="check-label"><input id="unmatched-credit" type="checkbox" ${old?.unmatchedCredit?'checked':''}>This is an unmatched credit actually received</label><p class="small">Pending refunds do not increase your money.</p></div>${dateField("date","Date",old?.date||defDate)}<div id="rate-row" class="grid"><div>${field("rate","1 expense currency in " + t.currency,initialRate,"number",'required min="0.000001" max="1000000" step="any" inputmode="decimal"')}</div><div>${field("rate-inverse","or","","number",'min="0.000001" step="any" inputmode="decimal"')}</div></div>${field("note","What did you buy? · optional",old?.note||"","text",'maxlength="1000"')}</details><div class="expense-save">${footer(old?"Save changes":"Save expense")}</div>${old?`<button type="button" class="danger" data-action="delete-expense" data-id="${esc(id)}">Delete expense</button>`:''}</form>`);
+  if (!old && modalDraftDay && modalDraftDay !== defDate) $('#date').value = defDate;
   const purchaseId=old?.id||uid(),moveId=uid();
   const readRecord=()=>{const amount=cents($('#amount').value)*($('#kind').value==='refund'?-1:1),currency=$('#expense-currency').value,rate=Number($('#rate').value);return {id:purchaseId,date:$('#date').value,amount,currency,rate,base:convert(amount,rate),pool:$('#pool').value,...(state.fixedBudget?{fundingSource:$('#funding-source').value}:{}),category:$('#category').value,note:$('#note').value.trim(),...($('#kind').value==='refund'?{refundOf:$('#refund-original').value||undefined,unmatchedCredit:$('#unmatched-credit').checked}:{})};};
   const readMove=()=>!old&&$('#kind').value==='expense'&&$('#expense-cover-from').value?{id:moveId,from:$('#expense-cover-from').value,amount:cents($('#expense-cover-amount').value),acknowledgeEmergency:$('#expense-cover-emergency').checked}:undefined;
@@ -718,7 +685,11 @@ function expenseForm(id) {
     }
     if($('#expense-booking').selectedOptions[0]?.hidden)$('#expense-booking').value='';
     const c = $("#expense-currency").value;
-    $("#amount").step = c === "JPY" ? "1" : "0.01";
+    $("#amount").step = $("#amount").min = c === "JPY" ? "1" : "0.01";
+    $('label[for="rate"]').textContent = "1 " + c + " in " + t.currency;
+    $('label[for="rate-inverse"]').textContent = "or: 1 " + t.currency + " in " + c;
+    $("#rate-row").hidden = c === t.currency;
+    if (document.activeElement !== $("#rate-inverse")) $("#rate-inverse").value = Number($("#rate").value) > 0 ? Number((1 / Number($("#rate").value)).toPrecision(6)) : "";
     $('#category-hint').textContent=isRefund||old?'Existing payment budget preserved.':$('#category').value==='Intercity travel'?'Trains, flights and long-distance buses.':'';
     $('#category-hint').hidden=!$('#category-hint').textContent;
     const selected=selectedBudget(),suggested=suggestedBudget($('#category').value);
@@ -737,15 +708,10 @@ function expenseForm(id) {
     $("#rate").disabled = c === t.currency;
     if (c === t.currency) $("#rate").value = 1;
     $("#conversion").hidden = c === t.currency;
-    $("#conversion").textContent =
-      (c === t.currency ? "Recorded amount: " : "Planning amount · " + ($("#rate").value || "rate required") + " " + t.currency + "/" + c + ": ") +
-      money(
-        Math.round(
-          (Number($("#amount").value) || 0) *
-            100 *
-            (Number($("#rate").value) || 0),
-        ),
-      );
+    const perHome = Number($("#rate-inverse").value);
+    $("#conversion").textContent = Number($("#rate").value) > 0
+      ? money(Math.round((Number($("#amount").value) || 0) * 100 * Number($("#rate").value))) + " in " + t.currency + " · 1 " + t.currency + " = " + perHome + " " + c
+      : "Enter the exchange rate below. It is remembered for this trip.";
     $('#expense-balance-preview').classList.remove('negative');
     let gap = 0;
     try{
@@ -793,13 +759,18 @@ function expenseForm(id) {
   };
   $("#amount").oninput = update;
   $("#rate").oninput = update;
+  $("#rate-inverse").oninput = () => {
+    const perUnit = Number($("#rate-inverse").value);
+    $("#rate").value = perUnit > 0 ? Number((1 / perUnit).toPrecision(10)) : "";
+    update();
+  };
   $("#kind").onchange = update;
   $("#date").onchange = update;
   if($("#funding-source"))$("#funding-source").onchange=()=>{$("#expense-booking").value="";$("#expense-reserve-ack").checked=false;update();};
   $("#pool").onchange = () => { $("#expense-booking").value = "";$("#expense-reserve-ack").checked=false; update(); };
   $("#refund-original").onchange = () => {
     const original = t.transactions.find(x => x.id === $("#refund-original").value);
-    if (original) {$("#pool").value = original.pool;if($("#funding-source"))$("#funding-source").value=original.fundingSource||original.pool;}
+    if (original) {$("#category").value = previousCategory = original.category;$("#pool").value = original.pool;if($("#funding-source"))$("#funding-source").value=original.fundingSource||original.pool;}
     update();
   };
   $('#category').onchange = () => {
@@ -898,6 +869,37 @@ function reservations() {
     });
   };
 }
+async function backupEverything() {
+  const records = await readAllNotebooks(), data = makeFullBackup(records), revisions = new Map(records.map((r) => [r.key, r.state.revision]));
+  await exportFile(JSON.stringify(data), "roam-everything-" + today() + ".json", "application/json", false, matchMedia("(pointer: coarse)").matches);
+  await noteBackups((n, key) => revisions.get(key) === n.revision && { lastBackup: data.exportedAt, exportFresh: true });
+  state = await read(notebookKey);
+  render();
+  if (data.unreadable) toast("Backup made. One trip could not be read; its raw data is in the file.");
+}
+async function previewFullRestore(raw, preview, stillSelected) {
+  const plan = planFullRestore(raw, await readAllNotebooks()), names = plan.add.flatMap((x) => x.state.trips.map((t) => t.name));
+  if (!stillSelected()) return;
+  const list = (items) => items.map(esc).join(", "), count = (n) => n + (n === 1 ? " record" : " records");
+  const conflict = (c, i) => `<div class="notice" data-conflict><strong>${esc(c.name)}: this phone and the backup differ.</strong><br>Only on this phone: ${count(c.onPhone)}${c.newestOnPhone ? `, newest ${esc(compactDate(c.newestOnPhone))}` : ""}.<br>Only in the backup: ${count(c.inBackup)}.${c.onPhone || c.inBackup ? "" : "<br>Names, dates, limits or settings differ."}<br>What is on this phone stays exactly as it is.${c.copy ? `<label class="check-label"><input type="checkbox" id="restore-copy-${i}"> Also add the backup's version as a separate trip</label>` : " To see the backup's version, restore this file in a separate recovery notebook."}</div>`;
+  preview.innerHTML = `${plan.add.length ? `<div class="notice"><strong>Will be restored:</strong> ${list(names) || "your shared fund"}</div>` : ""}${plan.same.length ? `<div class="notice">Already on this phone, identical: ${list(plan.same)}</div>` : ""}${plan.conflicts.map(conflict).join("")}${plan.unreadable ? '<div class="notice">One trip in this file was already damaged and cannot be restored here.</div>' : ""}${plan.add.length || plan.conflicts.some((c) => c.copy) ? '<button id="confirm-full-restore">Restore</button>' : ""}`;
+  const button = $("#confirm-full-restore"), chosen = () => [...plan.add, ...plan.conflicts.filter((c, i) => c.copy && $("#restore-copy-" + i).checked).map((c) => c.copy)];
+  if (!button) return;
+  const update = () => { button.disabled = !chosen().length; };
+  preview.onchange = update;
+  update();
+  button.onclick = () => action(async () => {
+    if (!stillSelected()) throw Error("Select the backup again.");
+    const add = chosen().map((x) => ({ ...x, state: { ...x.state, settings: { ...x.state.settings, ...state.settings } } }));
+    if (!add.length) return;
+    await addNotebooks(add);
+    const first = add.find((x) => x.state.trips.length) || add[0];
+    state = migrateState(await read(first.key));
+    selectNotebook(first.key);
+    if (first.state.active) await openTrip(first.key, first.state.active); else showSelectedTrip();
+    toast("Restored. Trips already here were not changed.");
+  });
+}
 async function exportFile(content, name, type, full = false, share = false) {
   const file = new File([content], name, { type });
   if (share && navigator.canShare?.({ files: [file] })) {
@@ -913,7 +915,7 @@ async function exportFile(content, name, type, full = false, share = false) {
   if (full)
     await change((n) => {
       n.lastBackup = new Date().toISOString();
-      n.exportRevision = n.revision + 1;
+      n.exportFresh = true;
       // Keep the reminder until the user confirms that this file exists in Files.
     });
   toast("Export prepared. Keep the file in Files; verify it saved.");
@@ -929,8 +931,9 @@ function importFile() {
     await action(async () => {
       const f = $("#backup-file").files[0];
       if (!f) return;
-      const raw = await readBackupFile(f),
-        data = parseBackup(raw),
+      const raw = await readBackupFile(f);
+      if (raw?.format === FULL_FORMAT) return previewFullRestore(raw, $("#import-preview"), () => selection === selectedImport && $("#backup-file")?.files[0] === f);
+      const data = parseBackup(raw),
         full = !state.trips.length && !state.fund.initialized;
 
       const fingerprint=await backupFingerprint(raw);
@@ -1021,7 +1024,7 @@ document.addEventListener("click", (e) => {
     if(a==="confirm-estimate") confirmEstimateForm(b.dataset.id);
     if(a==="category-total") categoryTotalDetails(b.dataset.pool);
     if(a==="coordinated-category") coordinatedCategoryDetails(b.dataset.pool);
-    if(a==="enable-coordination") coordinationForm();
+    if(a==="enable-coordination") { if(notebookKey==="data") coordinationForm(); else independentTripForm(); }
     if(a==="coordination-original-export")await exportFile(JSON.stringify(state.coordination.baseline,null,2),"roam-original-before-multiple-trips-v3.json","application/json");
     if(a==="enable-fixed") fixedActivationForm();
     if(a==="savings") savingsOverview();
@@ -1051,9 +1054,22 @@ document.addEventListener("click", (e) => {
       );
     }
     if (a === "close") close(false);
-    if (a === "verify-backup") { if(!state.lastBackup || state.exportRevision!==state.revision) throw Error("Export a fresh backup, then verify that file in Files."); await change(n=>{n.lastBackupVerified=new Date().toISOString();n.backupNeeded=false;}); toast("File verification noted. Keep your external backup."); }
-    if (a === "new-trip") {if(state.coordination)coordinatedTripForm();else if(state.fixedBudget)coordinationForm();else tripForm();}
-    if (a === "settings") tripForm(true);
+    if (a === "verify-backup") {
+      if (!state.lastBackup || !state.exportFresh) throw Error("Make a fresh backup first, then check that file in Files.");
+      await noteBackups((n) => n.exportFresh && { lastBackupVerified: new Date().toISOString(), backupNeeded: false });
+      state = await read(notebookKey);
+      render();
+      toast("Noted. Keep that file safe.");
+    }
+    if (a === "backup-all") await backupEverything();
+    if (a === "new-trip") independentTripForm();
+    if (a === "open-trip") await openTrip(b.dataset.key, b.dataset.id);
+    if (a === "delete-trip") await deleteTripForm(b.dataset.key, b.dataset.id);
+    if (a === "trip-picker") await showTrips();
+    if (a === "restore-trip") restoreTripForm();
+    if (a === "export-before-delete") await exportBeforeTripDelete(b.dataset.key, b.dataset.id);
+    if (a === "settings") tripForm();
+    if (a === "rename-trip") renameTripForm();
     if (a === "expense") expenseForm();
     if (a === "edit") expenseForm(b.dataset.id);
     if (a === "adjust") adjustForm(b.dataset.pool);
@@ -1067,11 +1083,11 @@ document.addEventListener("click", (e) => {
     if (a === "export")
       await exportFile(
         JSON.stringify(makeBackup(state), null, 2),
-        "roam-iphone-test-backup-" + today() + ".json",
+        notebookKey === "data" ? "roam-iphone-test-backup-" + today() + ".json" : tripBackupName(trip()),
         "application/json",
         true,
       );
-    if (a === "share-export") await exportFile(JSON.stringify(makeBackup(state),null,2),"roam-iphone-test-backup-"+today()+".json","application/json",true,true);
+    if (a === "share-export") await exportFile(JSON.stringify(makeBackup(state),null,2),notebookKey === "data" ? "roam-iphone-test-backup-"+today()+".json" : tripBackupName(trip()),"application/json",true,true);
     if (a === "csv")
       await exportFile(
         csv(trip()),
@@ -1125,40 +1141,196 @@ document.addEventListener("change", (e) => {
     renderEntries();
   }
 });
-$("#trip-picker").onclick = () => {
-  if (!state) return;
-  modal(
-    `<h2>Your trips</h2><div class="stack">${state.trips.map((t) => `<button class="quiet select-trip" data-id="${esc(t.id)}">${esc(t.name)}<div class="small">${esc(t.start)} → ${esc(t.end)}${t.included ? "" : " · Reference"}${t.id === state.active ? " · Current" : ""}</div></button>`).join("")}<button data-action="new-trip">＋ Create a new trip</button><button class="quiet" data-action="import">Restore backup</button><button data-action="close" class="link">Close</button></div>`,
-  );
-  document.querySelectorAll(".select-trip").forEach(
-    (b) =>
-      (b.onclick = () =>
-        action(async () => {
-          const selected=state.trips.find(t=>t.id===b.dataset.id),archive=state.referenceFunds?.find(a=>a.id===selected?.archiveId);
-          if(archive?.notebook){referenceOverview(archive.id);return;}
-          await change((n) => (n.active = b.dataset.id));
-          tab = state.fixedBudget&&!state.trips.find(t=>t.id===b.dataset.id).included?"history":"today";
-          query = "";
-          filter = "";
-          close();
-          render();
-        })),
-  );
-};
+function selectNotebook(key) {
+  notebookKey = key;
+  try { localStorage.setItem(tripSelectionKey, key); } catch {}
+}
+
+function showSelectedTrip() {
+  tab = "today";
+  historyFilter = { tripId: undefined, from: "", to: "", category: "" };
+  query = "";
+  filter = "";
+  deleted = null;
+  $("#conflict").hidden = true;
+  close();
+  render();
+  window.scrollTo(0, 0);
+}
+
+async function showTrips() {
+  const independent = await listIndependentTrips();
+  const legacy = notebookKey === "data" ? state : await read();
+  const trips = [...independent, ...legacy.trips.map(trip => ({ key: "data", trip }))]
+    .sort((a, b) => b.trip.start.localeCompare(a.trip.start) || a.trip.name.localeCompare(b.trip.name));
+  const row = (key, t, shared) => `<div class="trip-picker-row"><button class="quiet select-trip" data-action="open-trip" data-key="${esc(key)}" data-id="${esc(t.id)}">${esc(t.name)}<div class="small">${tripDates(t)}${shared ? " · Shared fund" : ""}${t.closed ? " · Archived" : ""}${key === notebookKey && t.id === state.active ? " · Current" : ""}</div></button><button class="danger trip-delete" type="button" data-action="delete-trip" data-key="${esc(key)}" data-id="${esc(t.id)}" aria-label="Delete ${esc(t.name)}">Delete</button></div>`;
+  modal(`<h2>Your trips</h2><div class="stack"><button data-action="new-trip">＋ New trip</button>${trips.map(({ key, trip }) => row(key, trip, key === "data" && trip.included)).join("")}<button class="link" data-action="restore-trip">Restore trip backup</button></div>`);
+}
+
+async function openTrip(key, id) {
+  let next = key === notebookKey ? structuredClone(state) : migrateState(await read(key));
+  const selected = next.trips.find(t => t.id === id);
+  if (!selected) throw Error("That trip is no longer available.");
+  const reference = next.referenceFunds?.find(a => a.id === selected.archiveId);
+  if (!reference?.notebook) {
+    const before = JSON.stringify(next);
+    next.active = id;
+    if (next.fixedBudget && selected.included) {
+      next = refreshFixedClock(next, Date.now());
+      settleFixedFunding(next, dateInZone(fixedContext(next).plan.zone));
+    }
+    if (JSON.stringify(next) !== before) next = await write(next, next.revision, key);
+  }
+  state = next;
+  selectNotebook(key);
+  showSelectedTrip();
+  if (reference?.notebook) referenceOverview(reference.id);
+}
+
+function tripDates(t) { return esc(compactDate(t.start) + " – " + compactDate(t.end)); }
+
+function tripBackupName(t) {
+  const name = t?.name.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
+  return `roam-${name || "trip"}-${today()}.json`;
+}
+
+function restoreTripForm() {
+  modal(`<h2>Restore a trip</h2><p>Choose a backup of everything, or of one trip.</p><label for="restore-trip-file">Trip backup</label><input id="restore-trip-file" type="file" accept=".json,application/json"><div id="restore-trip-preview" aria-live="polite"></div><button class="link" data-action="import">Restore a shared-fund backup</button><button class="link" data-action="trip-picker">Back to trips</button>`);
+  const input = $("#restore-trip-file");
+  input.onchange = () => action(async () => {
+    const preview = $("#restore-trip-preview");
+    preview.replaceChildren();
+    const file = input.files[0];
+    if (!file) return;
+    const raw = await readBackupFile(file);
+    if (raw?.format === FULL_FORMAT) return previewFullRestore(raw, preview, () => preview.isConnected && input.files[0] === file);
+    const fresh = migrateState({ revision:0, trips:[], active:null, lastBackup:null });
+    const restored = restoreBackup(fresh, raw, "full");
+    if (restored.trips.length !== 1 || restored.coordination || !restored.trips[0].included)
+      throw Error("Use Restore a shared-fund backup for this file.");
+    await previewFullRestore(asFullBackup(raw, restored.trips[0]), preview, () => preview.isConnected && input.files[0] === file);
+  });
+}
+
+async function exportBeforeTripDelete(key, id) {
+  const saved = migrateState(await read(key));
+  if (!saved.trips.some(t => t.id === id)) throw Error("This trip was already removed.");
+  const name = key === "data" ? "roam-shared-fund-" + today() + ".json" : tripBackupName(saved.trips.find(t => t.id === id));
+  await exportFile(JSON.stringify(makeBackup(saved),null,2), name, "application/json");
+}
+
+function independentTripForm() {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const date = dateInZone(zone);
+  modal(`<h2>New trip</h2><form id="independent-trip-form">${field("name","Trip name","","text",'required maxlength="100" placeholder="China summer trip"')}<div class="grid"><div>${dateField("start","First day",date)}</div><div>${dateField("end","Last day",date)}</div></div>${field("opening","Money set aside for this trip · USD","0","number",'required min="0" step="0.01" inputmode="decimal"')}<p class="small">Start at 0 and add money later, or enter what you already set aside. Any money left after reserves goes to everyday spending.</p><details><summary>Set aside money for hotels, transport or emergencies</summary><div class="grid">${["hotels","transport","emergency"].map(pool => `<div>${field(pool,names[pool],"0","number",'min="0" step="0.01" inputmode="decimal"')}</div>`).join("")}</div></details><details><summary>Currency & time zone</summary><label for="currency">Budget currency</label><select id="currency">${options(currencies,"USD")}</select>${field("zone","Trip time zone",zone,"text",'required list="travel-zone-options"')}${travelZoneOptions()}</details><p class="small" id="trip-budget-preview" role="status"></p>${footer("Create trip")}</form>`);
+  const updateCurrency = () => {
+    document.querySelector('label[for="opening"]').textContent = "Money set aside for this trip · " + $("#currency").value;
+  };
+  // Days already over get no allowance; their share stays available to assign.
+  const passedNote = (daily, days) => {
+    const passed = Math.min(days, dayNumber(dateInZone($("#zone").value.trim())) - dayNumber($("#start").value));
+    return passed > 0 ? ` ${passed} ${passed === 1 ? "day is" : "days are"} already over; ${money(passed * Math.floor(daily / days), $("#currency").value)} stays available to assign.` : "";
+  };
+  const updateBudget = () => {
+    updateCurrency();
+    const preview = $("#trip-budget-preview");
+    try {
+      const days = dayNumber($("#end").value) - dayNumber($("#start").value) + 1;
+      const daily = cents($("#opening").value) - ["hotels","transport","emergency"]
+        .reduce((total,pool) => total + cents($("#"+pool).value), 0);
+      preview.textContent = days < 1 ? "The last day must be on or after the first day."
+        : daily < 0 ? "The reserves are higher than the amount set aside."
+        : daily > 0 ? `${money(daily,$("#currency").value)} for everyday spending: ${money(Math.floor(daily / days),$("#currency").value)} a day for ${days} ${days === 1 ? "day" : "days"}.${passedNote(daily, days)}`
+        : "";
+    } catch { preview.textContent = ""; }
+  };
+  $("#independent-trip-form").addEventListener("input",updateBudget);
+  $("#independent-trip-form").addEventListener("change",updateBudget);
+  updateBudget();
+  $("#independent-trip-form").onsubmit = e => {
+    e.preventDefault();
+    action(async () => {
+      const value = id => $("#"+id).value;
+      const next = createIndependentTrip({
+        name: value("name"), start: value("start"), end: value("end"),
+        zone: value("zone").trim(), currency: value("currency"),
+        opening: cents(value("opening")), instant: Date.now(),
+        reserves: Object.fromEntries(["hotels","transport","emergency"].map(pool => [pool, cents(value(pool) || 0)])),
+      });
+      next.settings = { ...state.settings };
+      const key = "trip:" + next.active;
+      state = await write(next, 0, key);
+      selectNotebook(key);
+      showSelectedTrip();
+      toast("Trip created");
+    });
+  };
+}
+
+async function deleteTripForm(key, id) {
+  const source = migrateState(await read(key));
+  const selected = source.trips.find(t => t.id === id);
+  if (!selected) throw Error("That trip is no longer available.");
+  const shared = key === "data";
+  modal(`<h2>Delete ${esc(selected.name)}?</h2><p>This removes the trip and its budgets, expenses and bookings from Roam.${shared ? " The recorded shared cash balance stays the same." : ""}</p><button class="quiet" data-action="export-before-delete" data-key="${esc(key)}" data-id="${esc(id)}">${shared ? "Back up shared fund" : "Back up this trip"}</button><form id="delete-trip-form" data-no-draft><label class="check-label"><input id="confirm-trip-delete" type="checkbox" required>I want to delete this trip.</label>${footer("Delete trip")}</form>`);
+  $("#delete-trip-form").onsubmit = e => {
+    e.preventDefault();
+    action(async () => {
+      if (!$("#confirm-trip-delete").checked) return;
+      const next = shared ? deleteLegacyTrip(source, id, dateInZone(selected.zone)) : null;
+      let fallbackKey = "data";
+      let fallback;
+      if (key === notebookKey && (!shared || !next.trips.length)) {
+        const independent = await listIndependentTrips();
+        const other = independent.find(t => t.key !== key);
+        fallbackKey = other?.key ?? "data";
+        if (fallbackKey !== key) fallback = migrateState(await read(fallbackKey));
+      }
+      if (shared) {
+        next.backupNeeded = true; next.exportFresh = false;
+        const saved = await writeSharedTripDeletion(next, source.revision, id);
+        if (key === notebookKey) state = saved;
+      } else {
+        await deleteIndependentTrip(key, source.revision);
+      }
+      if (fallback) {
+        state = fallback;
+        selectNotebook(fallbackKey);
+      }
+      showSelectedTrip();
+      toast("Trip deleted");
+    });
+  };
+}
+
+$("#trip-picker").onclick = () => { if (state) action(showTrips); };
+document.addEventListener("focusin", (e) => { if (e.target.type === "number" && e.target.value === "0") e.target.select(); });
+document.addEventListener("invalid", (e) => {
+  for (let d = e.target.closest("details"); d; d = d.parentElement.closest("details")) d.open = true;
+}, true);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && state && !$("#dialog").open) render();
 });
 window.addEventListener("online", status);
 window.addEventListener("offline", status);
 try {
-  state = await read();
+  let selectedKey;
+  try { selectedKey = localStorage.getItem(tripSelectionKey); } catch {}
+  if (/^trip:[0-9a-f-]{36}$/.test(selectedKey || "")) {
+    const saved = await read(selectedKey);
+    if (saved.trips.length) {
+      state = saved;
+      notebookKey = selectedKey;
+    }
+  }
+  state ??= await read();
 
   const originalState = state;
   state = migrateState(state);
   if (originalState.schemaVersion === undefined)
-    state = await write(state, originalState.revision);
+    state = await write(state, originalState.revision, notebookKey);
   if (!trip()) state.active = state.trips[0]?.id || null;
-  if(state.fixedBudget){if(!state.coordination||!trip()?.included)state.active=fixedContext().tripId;state=refreshFixedClock(state,Date.now());settleFixedFunding(state,today());state=await write(state,state.revision);}
+  if(state.fixedBudget){if(!state.coordination||!trip()?.included)state.active=fixedContext().tripId;state=refreshFixedClock(state,Date.now());settleFixedFunding(state,today());state=await write(state,state.revision,notebookKey);}
   render();
   bootComplete = true;
   navigator.storage?.persist?.().catch(() => {});
@@ -1166,6 +1338,7 @@ try {
     let reg;
     try{reg=await navigator.serviceWorker.register("./sw.js",{scope:"./"});}
     catch(error){reg=await navigator.serviceWorker.getRegistration("./");if(!reg)throw error;}
+    let retries = 0;
     const check = async () => {
       const controller=navigator.serviceWorker.controller;
       readyOffline=false;
@@ -1173,11 +1346,12 @@ try {
        readyOffline=await new Promise(resolve=>{const channel=new MessageChannel();const timer=setTimeout(()=>resolve(false),3000);channel.port1.onmessage=e=>{clearTimeout(timer);resolve(e.data?.ready===true);channel.port1.close();};controller.postMessage({type:"CHECK_OFFLINE"},[channel.port2]);});
       }
       status();
+      if (!readyOffline && retries++ < 10) setTimeout(check, 3000); // a busy phone may answer late
     };
     await navigator.serviceWorker.ready;
     await check();
-    reg.addEventListener("updatefound", () => {
-      const w = reg.installing;
+    // A quick download can begin before this line, so an update already on its way is watched too.
+    const watch = (w) =>
       w?.addEventListener("statechange", () => {
         if (w.state === "installed") {
           check();
@@ -1187,7 +1361,11 @@ try {
           }
         }
       });
-    });
+    reg.addEventListener("updatefound", () => watch(reg.installing));
+    watch(reg.installing);
+    // Look for a new version on opening and on coming back; offline this simply finds nothing.
+    const look = () => { if (!document.hidden && navigator.onLine) reg.update().catch(() => {}); };
+    document.addEventListener("visibilitychange", look);
     if (reg.waiting) {
       pending = reg.waiting;
       status();
@@ -1198,6 +1376,7 @@ try {
         toast("Update ready. Finish editing to reload safely.");
       } else location.reload();
     });
+    look();
   }
 } catch (e) {
   if (bootComplete) {
@@ -1230,7 +1409,7 @@ try {
 function correctionForm(id) {
  const t=trip(), x=t.transactions.find(x=>x.id===id), b=t.bookings.find(b=>b.id===x?.bookingId);
  if (!b || !t.included) throw Error("Choose a live booking payment.");
- modal(`<h2>Correct recorded ${x.base < 0 ? "refund" : "payment"}</h2><p class="small">Earlier ${esc(x.date)} · ${money(x.base)}. This corrects your records; it is not another payment or refund.</p><form id="correction-form" data-draft-key="correction-${esc(id)}">${field("correction-amount","Correct amount in " + x.currency,Math.abs(x.amount)/100,"number",'required min="0.01" step="0.01" inputmode="decimal"')}${field("correction-rate","1 " + x.currency + " in " + t.currency,x.rate,"number",'required min="0.000001" step="any"')}${dateField("correction-date","Correct payment date",x.date)}${field("correction-note","Reason for correction","","text",'required maxlength="800"')}<p id="correction-preview" class="notice"></p>${footer("Save correction")}</form>`);
+ modal(`<h2>Correct recorded ${x.base < 0 ? "refund" : "payment"}</h2><p class="small">Earlier ${esc(compactDate(x.date))} · ${money(x.base)}. This corrects your records; it is not another payment or refund.</p><form id="correction-form" data-draft-key="correction-${esc(id)}">${field("correction-amount","Correct amount in " + x.currency,Math.abs(x.amount)/100,"number",'required min="0.01" step="0.01" inputmode="decimal"')}${field("correction-rate","1 " + x.currency + " in " + t.currency,x.rate,"number",'required min="0.000001" step="any"')}${dateField("correction-date","Correct payment date",x.date)}${field("correction-note","Reason for correction","","text",'required maxlength="800"')}<p id="correction-preview" class="notice"></p>${footer("Save correction")}</form>`);
  const preview=()=> { try { const next=structuredClone(state),tr=next.trips.find(a=>a.id===t.id),bk=tr.bookings.find(a=>a.id===b.id);correctBookingTransaction(tr,bk,id,{amount:cents($("#correction-amount").value),currency:x.currency,rate:Number($("#correction-rate").value),date:$("#correction-date").value,note:$("#correction-note").value||"Preview",asOf:today()});$("#correction-preview").textContent="Actual money: " + money(fundStats(state).actual,state.fund.currency) + " → " + money(fundStats(next).actual,state.fund.currency)+" · Booking unpaid: " + money(bookingStatus(tr,bk).unpaid); } catch(e){$("#correction-preview").textContent=e.message;} };
  $("#correction-form").oninput=preview;preview();
  $("#correction-form").onsubmit=e=>{e.preventDefault();action(async()=>{await change(n=>{const tr=n.trips.find(a=>a.id===t.id);correctBookingTransaction(tr,tr.bookings.find(a=>a.id===b.id),id,{amount:cents($("#correction-amount").value),currency:x.currency,rate:Number($("#correction-rate").value),date:$("#correction-date").value,note:$("#correction-note").value.trim(),asOf:today()});});close();toast("Correction saved. Earlier values retained in history.");});};
@@ -1242,7 +1421,7 @@ function applyAppearance(mode) {
 }
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>applyAppearance(state?.settings?.appearance||"system"));
 function backupPanel() {
- return `<section class="card backup"><h2>Keep a copy</h2><p class="small">Complete JSON includes your fund, every trip and accounting history. ${state.fixedBudget?(state.coordination?"V4 preserves every trip’s independent limits, savings and transfers plus the original V3 snapshot. Older apps cannot read V4. ":"V3 preserves fixed daily limits, savings and budget moves. ")+"Use a separate empty notebook for editable recovery. Imports into another fixed-budget notebook are read-only references. ":""}CSV cannot restore Roam.</p><p class="small">Last export prepared: ${state.lastBackup?esc(new Date(state.lastBackup).toLocaleString()):"Never"}<br>Last file check you confirmed: ${state.lastBackupVerified?esc(new Date(state.lastBackupVerified).toLocaleString()):"Not yet"}</p>${state.backupNeeded || !state.lastBackup ? '<p class="small">Recent changes need a backup. Save a complete JSON copy, then check it in Files.</p>' : '<p class="small">Roam cannot see files saved in Files. Check your saved copy before marking it verified.</p>'}<div class="stack"><button data-action="export">Download complete backup · JSON</button><button class="quiet" data-action="share-export">Share backup / Save to Files</button><button class="quiet" data-action="import">Restore or import a backup</button><button class="quiet" data-action="verify-backup">I verified the file in Files</button>${trip()?'<button class="link" data-action="csv">Export this trip · CSV</button>':''}</div><p class="small">Clearing website data or losing this device can remove local records. Keep an external copy.</p></section>`;
+ return `<section class="card backup"><h2>Keep a copy</h2>${safariTab ? `<p class="notice">${safariNote}</p>` : ""}<p class="small">One file with every trip, its money and history. Save it in Files or send it to yourself, then check that it is there.</p><p class="small">Last backup: ${state.lastBackup?esc(new Date(state.lastBackup).toLocaleString()):"Never"}<br>Last checked by you: ${state.lastBackupVerified?esc(new Date(state.lastBackupVerified).toLocaleString()):"Not yet"}</p>${state.backupNeeded || !state.lastBackup ? '<p class="small">Recent changes need a backup.</p>' : ""}<div class="stack"><button data-action="backup-all">Back up everything</button><button class="quiet" data-action="verify-backup">I checked the file in Files</button><button class="quiet" data-action="${notebookKey === "data" ? "import" : "restore-trip"}">Restore a backup</button></div><details><summary>${notebookKey === "data" ? "Shared fund only" : "This trip only"}</summary><div class="stack"><button class="quiet" data-action="export">Download as JSON</button><button class="quiet" data-action="share-export">Share or save to Files</button>${trip()?'<button class="quiet" data-action="csv">Spreadsheet of this trip · CSV</button>':""}</div><p class="small">A CSV file cannot restore Roam.</p></details><p class="small">Clearing website data or losing this phone removes the records on it.</p></section>`;
 }
 function renderSettings() {
  $("#main").innerHTML=`<h1>Settings & backups</h1>${/^recovery-[0-9a-f-]{36}$/.test(new URLSearchParams(location.search).get("notebook")||"")?'<div class="notice">Separate recovery notebook. Original records are untouched. Keep this URL to reopen this copy; the normal Home Screen icon opens the original.<button class="link" data-action="original-notebook">Return to original notebook</button></div>':''}${drafts.size?'<button class="link" data-action="discard-drafts">Discard retained unsaved drafts</button>':''}<section class="card"><h2>Appearance</h2><label for="appearance">Theme</label><select id="appearance">${options(["system","light","dark"],state.settings?.appearance||"system")}</select><p class="small">System follows your device. Your choice works offline.</p></section>${dailyModePanel()}${backupPanel()}${referenceLibraryPanel()}`;
@@ -1282,7 +1461,7 @@ window.addEventListener("pagehide",rememberDraft);
 function bookingRefundNotice(t,b){return state.coordination&&b.pool==='daily'&&new Set(t.transactions.filter(x=>x.bookingId===b.id&&x.base>0).map(x=>x.date)).size>1?'<p class="notice">Payments span several daily budgets. A received refund stays in this trip’s Daily budget without guessing which earlier day to credit. You can move any available excess after future limits are protected.</p>':'';}
 function bookingOverview(id){
  const t=trip(),b=t.bookings.find(x=>x.id===id),st=bookingStatus(t,b);
- modal(`<h2>${esc(b.name)}</h2><p class="small">${esc(names[b.pool])}${b.city?' · '+esc(b.city):''}${b.dueDate||b.serviceDate?' · Payment due '+esc(b.dueDate||b.serviceDate):''}</p><section class="card budget-detail tone-border-${b.pool}">${b.stayStart?`<p class="small">Stay / service ${esc(b.stayStart)} → ${esc(b.stayEnd)}</p>`:''}<div class="row"><span>${b.estimated?'Estimated cost':b.cancelled?'Final cancellation cost':'Agreed cost'}</span><strong>${money(st.liability)}</strong></div><div class="row"><span>Net paid</span><strong>${money(st.net)}</strong></div><div class="row"><span>Still to pay</span><strong>${money(st.unpaid)}</strong></div>${st.pendingRefund?`<p class="notice">${money(st.pendingRefund)} refund pending · excluded from your money.</p>`:''}</section><p class="small">${b.estimated?"This is a planning estimate. Confirm the cost before recording a payment.":"Viewing this booking records no payment."}</p>${t.included&&!t.closed?`<div class="stack"><button class="quiet" data-action="booking-details-edit" data-id="${esc(id)}">Edit booking name, city & dates</button>${b.estimated&&!b.cancelled?`<button data-action="confirm-estimate" data-id="${esc(id)}">Confirm agreed cost</button>`:''}${(!b.cancelled&&st.unpaid)?`<button data-action="booking-action" data-id="${esc(id)}" data-mode="pay">Record payment</button>`:''}${st.pendingRefund>0?`<button class="quiet" data-action="booking-action" data-id="${esc(id)}" data-mode="refund">Record refund received</button>`:''}<button class="quiet" data-action="booking-action" data-id="${esc(id)}" data-mode="${b.cancelled?'cancel':'revise'}">${b.cancelled?'Review cancellation cost':'Edit agreed cost'}</button>${!b.cancelled?`<button class="quiet" data-action="booking-action" data-id="${esc(id)}" data-mode="service">Change due / service date</button><button class="link" data-action="booking-action" data-id="${esc(id)}" data-mode="cancel">Cancel booking</button>`:''}${!b.estimated?`<button class="link" data-action="booking-action" data-id="${esc(id)}" data-mode="link">Link an already recorded payment</button>`:''}</div>`:''}${bookingRefundNotice(t,b)}<h3>Payments & refunds</h3>${t.transactions.filter(x=>x.bookingId===b.id).map(x=>`<div class="card"><div class="row"><span>${esc(x.date)} · ${x.base>0?'Payment':'Refund received'}</span><strong class="${x.base>0?'expense-amount':'refund-amount'}">${x.base>0?'−':'+'}${money(Math.abs(x.base))}</strong></div>${t.included&&!t.closed?`<button class="link" data-action="correct-booking" data-id="${esc(x.id)}">Correct this record</button>`:''}</div>`).join('')||'<p class="small">No payments recorded yet.</p>'}<details><summary>Booking change history</summary>${b.changes.map(x=>`<p class="small">${esc(x.date)} · ${esc(x.type)}${x.note?' · '+esc(x.note):''}</p>`).join('')}</details>`);
+ modal(`<h2>${esc(b.name)}</h2><p class="small">${esc(names[b.pool])}${b.city?' · '+esc(b.city):''}${b.dueDate||b.serviceDate?' · Payment due '+esc(compactDate(b.dueDate||b.serviceDate)):''}</p><section class="card budget-detail tone-border-${b.pool}">${b.stayStart?`<p class="small">Stay / service ${esc(b.stayStart)} → ${esc(b.stayEnd)}</p>`:''}<div class="row"><span>${b.estimated?'Estimated cost':b.cancelled?'Final cancellation cost':'Agreed cost'}</span><strong>${money(st.liability)}</strong></div><div class="row"><span>Net paid</span><strong>${money(st.net)}</strong></div><div class="row"><span>Still to pay</span><strong>${money(st.unpaid)}</strong></div>${st.pendingRefund?`<p class="notice">${money(st.pendingRefund)} refund pending · excluded from your money.</p>`:''}</section><p class="small">${b.estimated?"This is a planning estimate. Confirm the cost before recording a payment.":"Viewing this booking records no payment."}</p>${t.included&&!t.closed?`<div class="stack"><button class="quiet" data-action="booking-details-edit" data-id="${esc(id)}">Edit booking name, city & dates</button>${b.estimated&&!b.cancelled?`<button data-action="confirm-estimate" data-id="${esc(id)}">Confirm agreed cost</button>`:''}${(!b.cancelled&&st.unpaid)?`<button data-action="booking-action" data-id="${esc(id)}" data-mode="pay">Record payment</button>`:''}${st.pendingRefund>0?`<button class="quiet" data-action="booking-action" data-id="${esc(id)}" data-mode="refund">Record refund received</button>`:''}<button class="quiet" data-action="booking-action" data-id="${esc(id)}" data-mode="${b.cancelled?'cancel':'revise'}">${b.cancelled?'Review cancellation cost':'Edit agreed cost'}</button>${!b.cancelled?`<button class="quiet" data-action="booking-action" data-id="${esc(id)}" data-mode="service">Change due / service date</button><button class="link" data-action="booking-action" data-id="${esc(id)}" data-mode="cancel">Cancel booking</button>`:''}${!b.estimated?`<button class="link" data-action="booking-action" data-id="${esc(id)}" data-mode="link">Link an already recorded payment</button>`:''}</div>`:''}${bookingRefundNotice(t,b)}<h3>Payments & refunds</h3>${t.transactions.filter(x=>x.bookingId===b.id).map(x=>`<div class="card"><div class="row"><span>${esc(compactDate(x.date))} · ${x.base>0?'Payment':'Refund received'}</span><strong class="${x.base>0?'expense-amount':'refund-amount'}">${x.base>0?'−':'+'}${money(Math.abs(x.base))}</strong></div>${t.included&&!t.closed?`<button class="link" data-action="correct-booking" data-id="${esc(x.id)}">Correct this record</button>`:''}</div>`).join('')||'<p class="small">No payments recorded yet.</p>'}<details><summary>Booking change history</summary>${b.changes.map(x=>`<p class="small">${esc(compactDate(x.date))} · ${esc(x.type)}${x.note?' · '+esc(x.note):''}</p>`).join('')}</details>`);
 }
 function moneyDetails(){
  const legacy=moneyBreakdown(state),x=state.fixedBudget?moneyView():null,c=state.fund.currency,actual=x?x.actual:legacy.actual,free=x?x.transferable.unassigned:Math.max(0,legacy.unallocated),gap=x?x.uncovered:legacy.shortfall;
@@ -1302,7 +1481,7 @@ function dailyDetails(){
 }
 function transactionDetails(id,tripId){
  const t=state.trips.find(t=>t.id===(tripId||state.active)),x=t?.transactions.find(x=>x.id===id);if(!x)throw Error('Record not found.');
- modal(`<h2>${esc(names[x.category]||x.category)}</h2><p class="small">${x.base>0?'Purchase':x.unmatchedCredit?'Other received credit · not a linked purchase refund':'Refund received'}</p><h3 class="${x.base>0?'expense-amount':'refund-amount'}">${x.base>0?'−':'+'}${money(Math.abs(x.base),t.currency)}</h3><p>${esc(x.date)} · ${esc(t.name)}<br>Paid from ${esc(names[x.fundingSource||x.pool])}</p><p class="small">Original amount ${money(Math.abs(x.amount),x.currency)} · Stored rate ${esc(x.rate)} ${esc(t.currency)}/${esc(x.currency)}</p>${x.note?`<p>${esc(x.note)}</p>`:''}${x.refundOf?'<p class="small">Received refund linked to its original purchase.</p>':''}${state.fixedBudget&&!state.coordination&&t.included&&x.date<fixedContext().plan.activationDate&&!x.bookingId?'<p class="small">This record predates fixed daily mode. Later cash corrections affect available-to-allocate money; no earlier daily savings are invented.</p>':''}${t.included&&!t.closed?`<button class="quiet" data-action="edit-record" data-trip="${esc(t.id)}" data-id="${esc(id)}">${x.bookingId?'View booking & correction options':'Edit this record'}</button>`:t.closed?'<p class="small">Archived record. Reopen the trip to correct it.</p>':'<p>Read-only reference.</p>'}<details><summary>Corrections</summary>${t.changes.filter(c=>c.before?.id===id||c.after?.id===id).map(c=>`<p class="small">${esc(c.date)} · ${esc(c.type)}${c.note?' · '+esc(c.note):''}</p>`).join('')||'<p class="small">No corrections recorded.</p>'}</details>`);
+ modal(`<h2>${esc(names[x.category]||x.category)}</h2><p class="small">${x.base>0?'Purchase':x.unmatchedCredit?'Other received credit · not a linked purchase refund':'Refund received'}</p><h3 class="${x.base>0?'expense-amount':'refund-amount'}">${x.base>0?'−':'+'}${money(Math.abs(x.base),t.currency)}</h3><p>${esc(compactDate(x.date))} · ${esc(t.name)}<br>Paid from ${esc(names[x.fundingSource||x.pool])}</p><p class="small">Original amount ${money(Math.abs(x.amount),x.currency)}${x.currency===t.currency?'':` · 1 ${esc(t.currency)} = ${Number((1/x.rate).toPrecision(6))} ${esc(x.currency)}`}</p>${x.note?`<p>${esc(x.note)}</p>`:''}${x.refundOf?'<p class="small">Received refund linked to its original purchase.</p>':''}${state.fixedBudget&&!state.coordination&&t.included&&x.date<fixedContext().plan.activationDate&&!x.bookingId?'<p class="small">This record predates fixed daily mode. Later cash corrections affect available-to-allocate money; no earlier daily savings are invented.</p>':''}${t.included&&!t.closed?`<button class="quiet" data-action="edit-record" data-trip="${esc(t.id)}" data-id="${esc(id)}">${x.bookingId?'View booking & correction options':'Edit this record'}</button>`:t.closed?'<p class="small">Archived record. Reopen the trip to correct it.</p>':'<p>Read-only reference.</p>'}<details><summary>Corrections</summary>${t.changes.filter(c=>c.before?.id===id||c.after?.id===id).map(c=>`<p class="small">${esc(compactDate(c.date))} · ${esc(c.type)}${c.note?' · '+esc(c.note):''}</p>`).join('')||'<p class="small">No corrections recorded.</p>'}</details>`);
 }
 
 function bookingDetailsForm(id){
@@ -1312,7 +1491,7 @@ function bookingDetailsForm(id){
 }
 
 function dailyModePanel(){
- if(state.fixedBudget)return `<section class="card savings-card"><h2 id="budget-style-heading" tabindex="-1">Fixed daily budget</h2><p>${money(fixedContext().plan.originalTarget)} starting limit · ${esc(fixedContext().plan.zone)}. Unused funded money becomes savings after each travel day.</p><button class="quiet" data-action="savings">View savings & distribution</button><button class="link" data-action="${fixedContext().plan.archived?'reopen-fixed':'fixed-plan'}">${fixedContext().plan.archived?'Reopen archived trip for corrections':'Review daily limit, dates & clock'}</button>${state.coordination?'<button class="link" data-action="new-trip">Plan another trip</button><button class="link" data-action="coordination-original-export">Download original V3 transition snapshot</button>':'<button class="link" data-action="enable-coordination">Preview shared multi-trip planning</button>'}<details><summary>Original recovery snapshot</summary><p class="small">The V2 snapshot is the notebook as it was when fixed mode began. It excludes later purchases and budget moves. Keep the current complete backup for up-to-date recovery.</p><button class="quiet" data-action="fixed-original-export">Download original pre-switch snapshot · V2</button></details></section>`;
+ if(state.fixedBudget)return `<section class="card savings-card"><h2 id="budget-style-heading" tabindex="-1">Fixed daily budget</h2><p>${money(fixedContext().plan.originalTarget)} starting limit · ${esc(fixedContext().plan.zone)}. Unused funded money becomes savings after each travel day.</p><button class="quiet" data-action="savings">View savings & distribution</button><button class="link" data-action="${fixedContext().plan.archived?'reopen-fixed':'fixed-plan'}">${fixedContext().plan.archived?'Reopen archived trip for corrections':'Review daily limit, dates & clock'}</button>${state.coordination?'<button class="link" data-action="new-trip">Plan another trip</button><button class="link" data-action="coordination-original-export">Download original V3 transition snapshot</button>':notebookKey==='data'?'<button class="link" data-action="enable-coordination">Preview shared multi-trip planning</button>':''}<details><summary>Original recovery snapshot</summary><p class="small">The V2 snapshot is the notebook as it was when fixed mode began. It excludes later purchases and budget moves. Keep the current complete backup for up-to-date recovery.</p><button class="quiet" data-action="fixed-original-export">Download original pre-switch snapshot · V2</button></details></section>`;
  return `<section class="card"><h2 id="budget-style-heading" tabindex="-1">Daily budget style</h2><p class="small">Current mode: rolling allowance. Switch explicitly to a fixed daily limit and a separate savings balance. Your transactions and cash remain intact; a recovery snapshot is kept.</p><button class="quiet" data-action="enable-fixed" ${!trip()||!trip().included?'disabled':''}>Preview fixed daily mode</button></section>`;
 }
 function fixedActivationForm(){
@@ -1337,7 +1516,7 @@ function savingsOverview(){
  if(!state.fixedBudget){modal(`<h2>Daily savings</h2><p>Automatic savings is off.</p><p class="small">This trip uses Rolling budgets. Unused daily money stays in the everyday budget and changes later daily amounts.</p><button class="quiet" data-tab="settings">Review budget mode in Settings</button>`);return;}
  const x=fixedView(),p=x.plan;
  if(state.coordination){const label=a=>a.tripId?state.trips.find(t=>t.id===a.tripId).name+' · '+names[a.envelope]:names.unassigned;p.transfers=state.coordination.book.moves.filter(m=>m.from.tripId===state.active||m.to.tripId===state.active).map(m=>({...m,fromLabel:label(m.from),toLabel:label(m.to)}));}
- modal(`<h2>${esc(trip().name)} · savings</h2><section class="card savings-card"><span class="eyebrow">Available savings</span><strong class="fund-amount">${money(x.savingsAvailable)}</strong><p class="small">${money(x.earnedSavings)} earned from completed daily allowances. Budget moves below show where saved or set-aside money went.</p></section>${x.uncovered?`<p class="notice negative">${money(x.uncovered)} planning shortfall after corrections or overspending. No protected category was silently reduced.</p>`:''}${x.clock?.review?`<button class="notice detail-card" data-action="clock-review">Review travel clock before distributing savings ›</button>`:''}<button data-action="split-savings" ${!x.savingsAvailable||x.clock?.review||p.archived?'disabled':''}>Distribute savings</button><button class="quiet" data-action="${p.archived?'reopen-fixed':'fixed-transfer'}">${p.archived?'Reopen to move budgets':'Move money'}</button><h3>Budget moves & reversals</h3>${p.transfers.length?p.transfers.slice().reverse().map(t=>`<section class="card"><div class="row"><span>${esc(t.fromLabel||names[t.from])} → ${esc(t.toLabel||names[t.to])}</span><strong>${money(t.amount)}</strong></div><p class="small">${esc(t.date)} · ${esc(t.note)}${t.reversalOf?' · Reversal':''}</p>${!p.archived&&!t.reversalOf&&!p.transfers.some(a=>a.reversalOf===t.id)?`<button class="link" data-action="reverse-fixed" data-id="${esc(t.id)}">Review reversal</button>`:''}</section>`).join(''):'<p class="small">Nothing distributed yet. You can leave all unused daily money here.</p>'}`);
+ modal(`<h2>${esc(trip().name)} · savings</h2><section class="card savings-card"><span class="eyebrow">Available savings</span><strong class="fund-amount">${money(x.savingsAvailable)}</strong><p class="small">${money(x.earnedSavings)} earned from completed daily allowances. Budget moves below show where saved or set-aside money went.</p></section>${x.uncovered?`<p class="notice negative">${money(x.uncovered)} planning shortfall after corrections or overspending. No protected category was silently reduced.</p>`:''}${x.clock?.review?`<button class="notice detail-card" data-action="clock-review">Review travel clock before distributing savings ›</button>`:''}<button data-action="split-savings" ${!x.savingsAvailable||x.clock?.review||p.archived?'disabled':''}>Distribute savings</button><button class="quiet" data-action="${p.archived?'reopen-fixed':'fixed-transfer'}">${p.archived?'Reopen to move budgets':'Move money'}</button><h3>Budget moves & reversals</h3>${p.transfers.length?p.transfers.slice().reverse().map(t=>`<section class="card"><div class="row"><span>${esc(t.fromLabel||names[t.from])} → ${esc(t.toLabel||names[t.to])}</span><strong>${money(t.amount)}</strong></div><p class="small">${esc(compactDate(t.date))} · ${esc(t.note)}${t.reversalOf?' · Reversal':''}</p>${!p.archived&&!t.reversalOf&&!p.transfers.some(a=>a.reversalOf===t.id)?`<button class="link" data-action="reverse-fixed" data-id="${esc(t.id)}">Review reversal</button>`:''}</section>`).join(''):'<p class="small">Nothing distributed yet. You can leave all unused daily money here.</p>'}`);
 }
 function requirePlanningClock(){if(fixedContext().plan.archived)throw Error('Reopen the archived trip before changing its budgets.');const x=fixedView();if(x.clock?.review)throw Error('Review the travel clock before making budget moves. Recording real purchases is still available.');if(!state.coordination&&today()<fixedContext().plan.activationDate)throw Error('Budget moves become available when fixed mode begins.');}
 function savingsSplitForm(){
@@ -1359,7 +1538,7 @@ function fixedTransferForm(selectedPool){
  requirePlanningClock();const x=fixedView(),op=uid(),date=today(),g=x.global;
  const trips=g?g.book.trips.filter(t=>!t.plan.archived):[],defaults=defaultMove(ENVELOPES,selectedPool,x.transferable);
  const selector=(id,label)=>g?`<label for="${id}">${label}</label><select id="${id}">${trips.map(t=>`<option value="${esc(t.id)}" ${t.id===state.active?'selected':''}>${esc(t.name)}</option>`).join('')}</select>`:'';
- modal(`<h2>Move money</h2><p class="small">Only unspent, uncommitted money can move. Daily limits and unpaid bills stay protected. Available money is shared across your trips.</p><form id="fixed-transfer" data-draft-key="fixed-move-${esc(selectedPool||'general')}">${selector('from-trip','Source trip')}<label for="fixed-from">From budget</label><select id="fixed-from">${options(ENVELOPES,defaults.from)}</select>${selector('to-trip','Destination trip')}<label for="fixed-to">To budget</label><select id="fixed-to">${options(ENVELOPES,defaults.to)}</select><p id="transfer-available" class="notice" role="status"></p><p class="small">Only available money can move freely. Money held for a funding gap can move only to cover that gap; review confirms what changes.</p>${field('fixed-transfer-amount','Amount in '+state.fund.currency,'','number','required min="0.01" step="0.01" inputmode="decimal"')}${field('fixed-transfer-note','Note · optional','','text','maxlength="500"')}<label id="emergency-ack-label" class="check-label" hidden><input id="emergency-ack" type="checkbox">I choose to reduce my emergency reserve.</label>${footer('Review move')}</form>`);
+ modal(`<h2>Move money</h2><p class="small">Only unspent, uncommitted money can move. Daily limits and unpaid bills stay protected. ${notebookKey === "data" ? "Available money is shared across your trips." : "Available money belongs to this trip."}</p><form id="fixed-transfer" data-draft-key="fixed-move-${esc(selectedPool||'general')}">${selector('from-trip','Source trip')}<label for="fixed-from">From budget</label><select id="fixed-from">${options(ENVELOPES,defaults.from)}</select>${selector('to-trip','Destination trip')}<label for="fixed-to">To budget</label><select id="fixed-to">${options(ENVELOPES,defaults.to)}</select><p id="transfer-available" class="notice" role="status"></p><p class="small">Only available money can move freely. Money held for a funding gap can move only to cover that gap; review confirms what changes.</p>${field('fixed-transfer-amount','Amount in '+state.fund.currency,'','number','required min="0.01" step="0.01" inputmode="decimal"')}${field('fixed-transfer-note','Note · optional','','text','maxlength="500"')}<label id="emergency-ack-label" class="check-label" hidden><input id="emergency-ack" type="checkbox">I choose to reduce my emergency reserve.</label>${footer('Review move')}</form>`);
  if(selectedPool&&$('#fixed-to').value!==selectedPool){$('#fixed-to').value=selectedPool;$('#fixed-from').value=defaults.from;$('#fixed-transfer-amount').value='';$('#fixed-transfer-note').value='';}
  const update=()=>{$('#dialog-title').textContent='Move money to '+names[$('#fixed-to').value];const source=$('#fixed-from').value,sourceTrip=$('#from-trip')?.value,view=g?.views[sourceTrip];let available=view?Math.max(0,view.transferable[source]-(g.uncovered-view.uncovered)-(g.commitmentShortfall-view.commitmentShortfall)):x.transferable[source];if(g&&source==='unassigned')available=g.availableToAllocate;$('#transfer-available').textContent=money(available,state.fund.currency)+' free to move from '+names[source]+'. Future daily limits and unpaid bills stay protected.';for(const option of $('#fixed-from').options){const p=option.value;let eligible=(p==='unassigned'&&g?g.availableToAllocate:view?.transferable[p]??x.transferable[p])>0;if(!eligible){try{fixedMove(state,{id:'eligibility-preview',from:p,to:$('#fixed-to').value,amount:1,date,note:'Eligibility preview',acknowledgeEmergency:true,...(g?{fromTripId:sourceTrip,toTripId:$('#to-trip').value,instant:Date.now()}: {})},date);eligible=true;}catch{}}option.disabled=!eligible;}$('#fixed-transfer button[type=submit]').disabled=!!$('#fixed-from').selectedOptions[0]?.disabled;if(available===0)$('#transfer-available').textContent+=' No free money here. Choose another budget or review a move that covers this destination’s existing funding gap.';$('#emergency-ack-label').hidden=source!=='emergency';$('#emergency-ack').required=source==='emergency';if(g){$('#from-trip').disabled=source==='unassigned';$('#to-trip').disabled=$('#fixed-to').value==='unassigned';}};
  ['fixed-from','fixed-to','from-trip','to-trip'].forEach(id=>{if($('#'+id))$('#'+id).onchange=update;});update();
@@ -1376,8 +1555,8 @@ function fixedClockForm(){const p=fixedContext().plan;modal(`<h2>Review travel c
 function fixedPlanForm(){
  if(fixedContext().plan.archived){reopenFixedForm();return;}
  const p=fixedContext().plan,date=today(),tomorrow=new Date((dayNumber(date)+1)*86400000).toISOString().slice(0,10);
- modal(`<h2>Daily limit & travel dates</h2><p class="small">Original daily goal ${money(p.originalTarget)}. Changes are explicit and audited. Future date extensions require backing; they never create cash.</p><form id="fixed-plan-form">${field('plan-limit','Daily limit',p.targets.slice().sort((a,b)=>b.date.localeCompare(a.date))[0].amount/100,'number','required min="0" step="0.01"')}${dateField('plan-effective','Limit effective from',(tomorrow<p.activationDate?p.activationDate:tomorrow)<=p.end?(tomorrow<p.activationDate?p.activationDate:tomorrow):date)}${dateField('plan-end','Trip end',p.end)}${field('plan-zone','Travel time zone',p.zone,'text','required maxlength="100" list="travel-zone-options"')+travelZoneOptions()}${field('plan-reason','Reason','','text','required maxlength="500"')}${footer('Review plan change')}</form>`);
- $('#fixed-plan-form').onsubmit=e=>{e.preventDefault();action(async()=>{const reason=$('#plan-reason').value.trim(),effective=$('#plan-effective').value;let candidate=changeFixedDates(state,{end:$('#plan-end').value,zone:$('#plan-zone').value,reason},date);candidate=fixedTarget(candidate,{date:effective,amount:cents($('#plan-limit').value),reason},date);settleFixedFunding(candidate,date);const x=fixedProjection(candidate,date),rev=state.revision,sourceDraft=modalKey,newLimit=cents($('#plan-limit').value);modal(`<h2>Review daily plan</h2><p>Recorded money stays ${money(x.actual)}. New limit ${money(newLimit)} from ${esc(effective)}.</p><p class="small">Travel time zone: ${esc(p.zone)} → ${esc(candidate.coordination?coordinatedContext(candidate).plan.zone:candidate.fixedBudget.plan.zone)}. Existing purchase dates stay unchanged. A clock review may be required; unused days are not guessed.</p><p class="notice">${x.dailyFundingShortfall?money(x.dailyFundingShortfall)+' of daily limits is not backed yet.':'Daily limits remain backed.'}${x.clock?.review?' A travel-clock review is required.':''}</p><form id="confirm-plan">${footer('Confirm plan change')}</form>`);$('#confirm-plan').onsubmit=e=>{e.preventDefault();action(async()=>{if(state.revision!==rev)throw Error('Records changed; review again.');await commit(candidate);drafts.delete(sourceDraft);persistDrafts();close();toast('Daily plan change saved. Cash unchanged.');});};});};
+ modal(`<h2>Daily limit & travel dates</h2><p class="small">Original daily goal ${money(p.originalTarget)}. Changes are explicit and audited. Future date extensions require backing; they never create cash.</p><form id="fixed-plan-form">${field('plan-limit','Daily limit',p.targets.slice().sort((a,b)=>b.date.localeCompare(a.date))[0].amount/100,'number','required min="0" step="0.01"')}${dateField('plan-effective','Limit effective from',(tomorrow<p.activationDate?p.activationDate:tomorrow)<=p.end?(tomorrow<p.activationDate?p.activationDate:tomorrow):date)}${dateField('plan-end','Trip end',p.end)}${field('plan-zone','Travel time zone',p.zone,'text','required maxlength="100" list="travel-zone-options"')+travelZoneOptions()}${field('plan-reason','Reason · optional','','text','maxlength="500"')}${footer('Review plan change')}</form>`);
+ $('#fixed-plan-form').onsubmit=e=>{e.preventDefault();action(async()=>{const reason=$('#plan-reason').value.trim()||'Plan changed',effective=$('#plan-effective').value;let candidate=changeFixedDates(state,{end:$('#plan-end').value,zone:$('#plan-zone').value,reason},date);candidate=fixedTarget(candidate,{date:effective,amount:cents($('#plan-limit').value),reason},date);settleFixedFunding(candidate,date);const x=fixedProjection(candidate,date),rev=state.revision,sourceDraft=modalKey,newLimit=cents($('#plan-limit').value);modal(`<h2>Review daily plan</h2><p>Recorded money stays ${money(x.actual)}. New limit ${money(newLimit)} from ${esc(compactDate(effective))}.</p><p class="small">Travel time zone: ${esc(p.zone)} → ${esc(candidate.coordination?coordinatedContext(candidate).plan.zone:candidate.fixedBudget.plan.zone)}. Existing purchase dates stay unchanged. A clock review may be required; unused days are not guessed.</p><p class="notice">${x.dailyFundingShortfall?money(x.dailyFundingShortfall)+' of daily limits is not backed yet.':'Daily limits remain backed.'}${x.clock?.review?' A travel-clock review is required.':''}</p><form id="confirm-plan">${footer('Confirm plan change')}</form>`);$('#confirm-plan').onsubmit=e=>{e.preventDefault();action(async()=>{if(state.revision!==rev)throw Error('Records changed; review again.');await commit(candidate);drafts.delete(sourceDraft);persistDrafts();close();toast('Daily plan change saved. Cash unchanged.');});};});};
 }
 function fixedMoneyDetails(){moneyDetails();}
 function categoryTotalDetails(pool){const b=moneyBreakdown(state),c=state.fund.currency,total=b.trips.reduce((n,t)=>n+(t.pools.find(p=>p.pool===pool)?.amount||0),0);modal(`<h2>${esc(names[pool])} · all live trips</h2><h3>${money(total,c)} assigned</h3><p class="small">This is a grouping of your trip budgets, not extra money. Open a trip for its paid, unpaid and available breakdown.</p>${b.trips.map(t=>`<button class="money-row" data-action="money-trip" data-id="${esc(t.id)}" data-pool="${pool}"><span>${esc(t.name)}</span><strong>${money(t.pools.find(p=>p.pool===pool)?.amount||0,c)} ›</strong></button>`).join('')}`);}
@@ -1387,34 +1566,25 @@ function reopenFixedForm(){const t=state.trips.find(t=>t.id===fixedContext().tri
 
 function renderCompletedTrip(t,s){
  const summary=completedTripSummary(t,s.fixed),unresolved=summary.unpaid||summary.pendingRefund;
- $('#main').innerHTML=`${fundCard()}<div class="row"><h1>${esc(t.name)}</h1><span class="pill">${t.closed?'Archived':'Trip completed'}</span></div><p class="sub">${esc(t.start)} → ${esc(t.end)} · History preserved</p><section class="card completion-card"><div class="completion-title"><span aria-hidden="true">✓</span><h2>Trip summary</h2></div><div class="completion-metrics"><button class="completion-stat spending-stat" data-action="trip-history"><span class="small">Net spending</span><strong>${money(summary.net)}</strong><span class="small">${summary.purchases} purchases ›</span></button>${summary.savings!==null?`<button class="completion-stat savings-stat" data-action="savings"><span class="small">Still saved</span><strong>${money(summary.savings)}</strong><span class="small">View savings ›</span></button>`:''}<button class="completion-stat" data-action="trip-history"><span class="small">Refunds received</span><strong>${money(summary.refunds)}</strong><span class="small">${summary.refundRecords} records ›</span></button></div><p class="small">${t.closed?'Your records and balances are preserved. Reopen to make a correction.':'Your daily plan has ended. Review any missing purchases before archiving.'}${summary.earnedSavings!==null?' '+money(summary.earnedSavings)+' saved from completed days. Distributed savings stay in their chosen budgets.':''}</p><div class="completion-actions"><button data-action="trip-history">View spending history</button>${t.closed?(state.fixedBudget?'<button class="quiet" data-action="reopen-fixed">Reopen for a correction</button>':'<button class="quiet" data-tab="trip">View preserved trip details</button>'):'<button class="quiet" data-action="close-trip">Review trip completion</button>'}</div></section>${s.fixed?.clock?.review?'<button class="notice negative detail-card" data-action="clock-review">Review travel clock before relying on final savings ›</button>':''}${unresolved?`<p class="notice negative">${money(summary.unpaid)} confirmed bills remain unpaid · ${money(summary.pendingRefund)} refunds pending. Pending refunds are excluded from recorded money.</p>`:''}<button class="quiet" data-tab="trip">View preserved budgets & bookings ›</button>${state.backupNeeded?'<button class="link" data-tab="settings">Back up changes ›</button>':''}`;
+ $('#main').innerHTML=`${fundCard()}<div class="row"><h1>${esc(t.name)}</h1><span class="pill">${t.closed?'Archived':'Trip completed'}</span></div><p class="sub">${tripDates(t)} · History preserved</p><section class="card completion-card"><div class="completion-title"><span aria-hidden="true">✓</span><h2>Trip summary</h2></div><div class="completion-metrics"><button class="completion-stat spending-stat" data-action="trip-history"><span class="small">Net spending</span><strong>${money(summary.net)}</strong><span class="small">${summary.purchases} purchases ›</span></button>${summary.savings!==null?`<button class="completion-stat savings-stat" data-action="savings"><span class="small">Still saved</span><strong>${money(summary.savings)}</strong><span class="small">View savings ›</span></button>`:''}<button class="completion-stat" data-action="trip-history"><span class="small">Refunds received</span><strong>${money(summary.refunds)}</strong><span class="small">${summary.refundRecords} records ›</span></button></div><p class="small">${t.closed?'Your records and balances are preserved. Reopen to make a correction.':'Your daily plan has ended. Review any missing purchases before archiving.'}${summary.earnedSavings!==null?' '+money(summary.earnedSavings)+' saved from completed days. Distributed savings stay in their chosen budgets.':''}</p><div class="completion-actions"><button data-action="trip-history">View spending history</button>${t.closed?(state.fixedBudget?'<button class="quiet" data-action="reopen-fixed">Reopen for a correction</button>':'<button class="quiet" data-tab="trip">View preserved trip details</button>'):'<button class="quiet" data-action="close-trip">Review trip completion</button>'}</div></section>${s.fixed?.clock?.review?'<button class="notice negative detail-card" data-action="clock-review">Review travel clock before relying on final savings ›</button>':''}${unresolved?`<p class="notice negative">${money(summary.unpaid)} confirmed bills remain unpaid · ${money(summary.pendingRefund)} refunds pending. Pending refunds are excluded from recorded money.</p>`:''}<button class="quiet" data-tab="trip">View preserved budgets & bookings ›</button>${state.backupNeeded?'<button class="link" data-tab="settings">Back up changes ›</button>':''}`;
 }
 
 function referenceLibraryPanel(){const archives=(state.referenceFunds||[]).filter(a=>a.notebook);return archives.length?`<section class="card"><h2>Preserved reference notebooks</h2><p class="small">Frozen source money, savings and history. These do not affect live balances.</p>${archives.map(a=>`<button class="money-row" data-action="reference-view" data-id="${esc(a.id)}"><span>${esc(a.notebook.trips.find(t=>t.included)?.name||'Imported notebook')}</span><strong>View reference ›</strong></button>`).join('')}</section>`:'';}
-function referenceOverview(id){const archive=state.referenceFunds.find(a=>a.id===id),v=fixedReferenceSummary(archive),copies=state.trips.filter(t=>t.archiveId===id);modal(`<h2>Reference notebook</h2><p class="notice">Frozen copy · No effect on your live money. Source travel date ${esc(v.date)}. To edit a recovered copy, restore its complete backup in a separate empty notebook.</p><section class="card"><span class="eyebrow">Source recorded money · ${esc(v.currency)}</span><strong class="fund-amount">${money(v.actual,v.currency)}</strong><p class="small">This amount is informational and is never added to the current fund.</p></section><section class="card savings-card"><div class="row"><span>Source savings kept</span><strong>${money(v.balances.savings,v.currency)}</strong></div><p class="small">${money(v.earnedSavings,v.currency)} earned on completed source days. This snapshot does not accrue new savings.</p></section>${v.uncovered?`<p class="notice negative">Source planning shortfall: ${money(v.uncovered,v.currency)}.</p>`:''}${v.clockReview?'<p class="notice">The source had a pending clock review. Its saved boundary is preserved.</p>':''}<details><summary>Source budget breakdown</summary>${ENVELOPES.map(p=>`<div class="row"><span>${esc(names[p])}</span><strong>${money(v.balances[p],v.currency)}</strong></div>`).join('')}</details><h3>Read-only purchases & bookings</h3>${copies.map(t=>`<button class="money-row" data-action="reference-history" data-trip="${esc(t.id)}"><span>${esc(t.name)}</span><strong>${t.transactions.length} records ›</strong></button>`).join('')}<details><summary>Source booking summaries</summary>${v.trips.map(t=>t.bookings.map(b=>`<p class="small">${esc(b.name)}${b.city?' · '+esc(b.city):''} · ${b.estimated?'Estimate':b.cancelled?'Cancelled':'Confirmed'}<br>${money(b.net,t.currency)} net paid · ${money(b.unpaid,t.currency)} unpaid · ${money(b.pendingRefund,t.currency)} refund pending</p>`).join('')).join('')||'<p class="small">No source bookings.</p>'}</details><details><summary>Preserved allocation & plan history</summary>${v.transfers.map(t=>`<p class="small">${esc(t.date)} · ${esc(t.fromLabel||names[t.from])} → ${esc(t.toLabel||names[t.to])} · ${money(t.amount,v.currency)}<br>${esc(t.note)}</p>`).join('')}${v.audit.map(a=>`<p class="small">${esc(a.date)} · ${esc(a.type)} · ${esc(a.reason||'')}</p>`).join('')||(!v.transfers.length?'<p class="small">No source plan changes.</p>':'')}</details><button class="quiet" data-action="reference-export" data-id="${esc(id)}">Download preserved complete backup</button>`);}
+function referenceOverview(id){const archive=state.referenceFunds.find(a=>a.id===id),v=fixedReferenceSummary(archive),copies=state.trips.filter(t=>t.archiveId===id);modal(`<h2>Reference notebook</h2><p class="notice">Frozen copy · No effect on your live money. Source travel date ${esc(v.date)}. To edit a recovered copy, restore its complete backup in a separate empty notebook.</p><section class="card"><span class="eyebrow">Source recorded money · ${esc(v.currency)}</span><strong class="fund-amount">${money(v.actual,v.currency)}</strong><p class="small">This amount is informational and is never added to the current fund.</p></section><section class="card savings-card"><div class="row"><span>Source savings kept</span><strong>${money(v.balances.savings,v.currency)}</strong></div><p class="small">${money(v.earnedSavings,v.currency)} earned on completed source days. This snapshot does not accrue new savings.</p></section>${v.uncovered?`<p class="notice negative">Source planning shortfall: ${money(v.uncovered,v.currency)}.</p>`:''}${v.clockReview?'<p class="notice">The source had a pending clock review. Its saved boundary is preserved.</p>':''}<details><summary>Source budget breakdown</summary>${ENVELOPES.map(p=>`<div class="row"><span>${esc(names[p])}</span><strong>${money(v.balances[p],v.currency)}</strong></div>`).join('')}</details><h3>Read-only purchases & bookings</h3>${copies.map(t=>`<button class="money-row" data-action="reference-history" data-trip="${esc(t.id)}"><span>${esc(t.name)}</span><strong>${t.transactions.length} records ›</strong></button>`).join('')}<details><summary>Source booking summaries</summary>${v.trips.map(t=>t.bookings.map(b=>`<p class="small">${esc(b.name)}${b.city?' · '+esc(b.city):''} · ${b.estimated?'Estimate':b.cancelled?'Cancelled':'Confirmed'}<br>${money(b.net,t.currency)} net paid · ${money(b.unpaid,t.currency)} unpaid · ${money(b.pendingRefund,t.currency)} refund pending</p>`).join('')).join('')||'<p class="small">No source bookings.</p>'}</details><details><summary>Preserved allocation & plan history</summary>${v.transfers.map(t=>`<p class="small">${esc(compactDate(t.date))} · ${esc(t.fromLabel||names[t.from])} → ${esc(t.toLabel||names[t.to])} · ${money(t.amount,v.currency)}<br>${esc(t.note)}</p>`).join('')}${v.audit.map(a=>`<p class="small">${esc(compactDate(a.date))} · ${esc(a.type)} · ${esc(a.reason||'')}</p>`).join('')||(!v.transfers.length?'<p class="small">No source plan changes.</p>':'')}</details><button class="quiet" data-action="reference-export" data-id="${esc(id)}">Download preserved complete backup</button>`);}
 
 function coordinationForm(){
  const revision=state.revision;let candidate;
  try{candidate=activateCoordination(state,{instant:Date.now(),reason:'Enable shared multi-trip planning'});}catch(e){modal(`<h2>Prepare multiple trips</h2><p class="notice">${esc(e.message)}</p><p class="small">Your current notebook stays unchanged. Resolve the issue, then review this transition again.</p>`);return;}
  const g=coordinatedProjection(candidate,{instant:Date.now()});
  modal(`<h2>One fund, independent trips</h2><p>Recorded travel money stays <strong>${money(g.actual,state.fund.currency)}</strong>.</p><p class="small">Each trip keeps its own daily limit, saved money and booking protection. New trips use available shared money. Transfers change budgets, never cash.</p><div class="notice">Your current V3 notebook is preserved in a recovery snapshot. Future complete backups use V4; older app versions cannot read them. Your existing purchases and history stay intact.</div><form id="enable-coordination-form"><label class="check-label"><input id="coordination-ack" type="checkbox" required>I understand the recovery format changes to V4.</label>${footer('Enable shared trip planning')}</form>`);
- $('#enable-coordination-form').onsubmit=e=>{e.preventDefault();action(async()=>{if(state.revision!==revision||!$('#coordination-ack').checked)throw Error('Review a fresh transition preview.');const verified=activateCoordination(state,{instant:Date.now(),reason:'Enable shared multi-trip planning'});await commit(verified);close();toast('Shared planning enabled. Original cash and history preserved.');coordinatedTripForm();});};
-}
-function coordinatedTripForm(){
- const g=coordinatedProjection(state,{instant:Date.now()}),revision=state.revision,source=trip();
- modal(`<h2>Plan another trip</h2><p class="notice">${money(g.availableToAllocate,state.fund.currency)} available to assign across all trips. Existing budgets stay protected.</p><form id="coordinated-trip-form">${field('new-trip-name','Trip name','','text','required maxlength="100"')}${dateField('new-trip-start','Start',today())}${dateField('new-trip-end','End',today())}${field('new-trip-zone','Travel time zone',source?.zone||'Asia/Shanghai','text','required maxlength="100" list="travel-zone-options"')+travelZoneOptions()}${field('new-trip-target','Fixed daily limit in '+state.fund.currency,'','number','required min="0.01" step="0.01" inputmode="decimal"')}<p id="new-trip-daily" class="small" role="status"></p><div class="grid">${['hotels','transport','emergency','shopping','activities'].map(p=>`<div>${field('new-trip-'+p,names[p],0,'number','required min="0" step="0.01" inputmode="decimal"')}</div>`).join('')}</div><p class="small">The full daily plan is funded at creation. Future trips do not earn savings before their start. Trip planning uses ${esc(state.fund.currency)}; purchases may use local currencies.</p>${footer('Review trip allocation')}</form>`);
- const values=()=>{const start=$('#new-trip-start').value,end=$('#new-trip-end').value,zone=$('#new-trip-zone').value.trim(),target=cents($('#new-trip-target').value||0),first=start>dateInZone(zone)?start:dateInZone(zone),days=Math.max(0,dayNumber(end)-dayNumber(first)+1);return {name:$('#new-trip-name').value.trim(),start,end,zone,target,opening:{daily:days*target,...Object.fromEntries(['hotels','transport','emergency','shopping','activities'].map(p=>[p,cents($('#new-trip-'+p).value)]))},instant:Date.now()};};
- const update=()=>{try{const v=values(),total=Object.values(v.opening).reduce((n,x)=>n+x,0);$('#new-trip-daily').textContent=`Everyday budget ${money(v.opening.daily)} · Total assigned ${money(total)} · Shared money left ${money(g.availableToAllocate-total)}.`;}catch{$('#new-trip-daily').textContent='Choose valid dates, time zone and amounts.';}};document.querySelectorAll('#coordinated-trip-form input').forEach(e=>e.addEventListener('input',update));update();
- $('#coordinated-trip-form').onsubmit=e=>{e.preventDefault();action(async()=>{if(state.revision!==revision)throw Error('Records changed. Open a fresh trip preview.');const v=values(),candidate=addCoordinatedTrip(state,v),after=coordinatedProjection(candidate,{instant:Date.now()}),sourceDraft=modalKey,day=dateInZone(v.zone);
- modal(`<h2>Review ${esc(v.name)}</h2><p>${esc(v.start)} → ${esc(v.end)} · ${esc(v.zone)}</p><div class="notice">Recorded money stays ${money(after.actual,state.fund.currency)}. Available shared money becomes ${money(after.availableToAllocate,state.fund.currency)}.</div>${Object.entries(v.opening).filter(([,n])=>n).map(([p,n])=>`<div class="row"><span>${esc(names[p])}</span><strong>${money(n)}</strong></div>`).join('')}<p class="small">Your other trips’ limits and savings stay unchanged. This is an allocation, not an expense.</p><form id="confirm-coordinated-trip">${footer('Create funded trip')}</form>`);
- $('#confirm-coordinated-trip').onsubmit=e=>{e.preventDefault();action(async()=>{if(state.revision!==revision||dateInZone(v.zone)!==day)throw Error('Records or the destination date changed. Review again.');await commit(candidate);drafts.delete(sourceDraft);persistDrafts();tab='today';close();render();toast('Trip created. Shared cash unchanged.');});};});};
+ $('#enable-coordination-form').onsubmit=e=>{e.preventDefault();action(async()=>{if(state.revision!==revision||!$('#coordination-ack').checked)throw Error('Review a fresh transition preview.');const verified=activateCoordination(state,{instant:Date.now(),reason:'Enable shared multi-trip planning'});await commit(verified);close();toast('Shared planning enabled. Original cash and history preserved.');});};
 }
 function coordinatedCategoryDetails(pool){
  const g=coordinatedProjection(state,{instant:Date.now()});modal(`<h2>${esc(names[pool])} · every trip</h2><h3>${money(g.balances[pool],state.fund.currency)} remaining</h3><p class="small">These are portions of the same recorded money. Open a trip for its allocation, payments, unpaid bookings and available budget.</p>${g.book.trips.map(t=>`<button class="money-row" data-action="money-trip" data-id="${esc(t.id)}" data-pool="${esc(pool)}"><span>${esc(t.name)}${t.plan.archived?' · Archived':''}</span><strong>${money(g.views[t.id].balances[pool],state.fund.currency)} ›</strong></button>`).join('')}`);
 }
 function renderUpcomingTrip(t,s){
  const x=s.fixed,first=x.days.find(d=>d.date===x.plan.activationDate),limit=first?.target||x.plan.originalTarget;
- $('#main').innerHTML=`${fundCard()}<div class="row"><h1>${esc(t.name)}</h1><span class="pill">Upcoming</span></div><p class="sub">${esc(t.start)} → ${esc(t.end)} · ${esc(t.zone)}</p><section class="card"><h2>${x.dailyFundingShortfall?'Review daily backing':'Your trip is funded'}</h2>${x.dailyFundingShortfall?`<p class="notice negative">${money(x.dailyFundingShortfall)} more is needed to back the daily plan. Choose an available budget; no money is moved automatically.</p>`:''}${x.clock?.review?'<button class="notice detail-card" data-action="clock-review">Review travel clock ›</button>':''}<div class="row"><span>Fixed daily limit from ${esc(x.plan.activationDate)}</span><strong>${money(limit)}</strong></div><div class="row"><span>Daily budget held for this trip</span><strong>${money(x.balances.daily)}</strong></div><p class="small">Savings start accumulating after each funded travel day ends. No allowance is available before the daily plan starts.</p><button class="quiet" data-action="fixed-plan">Review dates & daily limit</button></section><div class="pool-strip">${['hotels','transport','emergency'].map(p=>reserveCard({pool:p,label:names[p],amountText:money(Math.abs(fixedPoolData(p).remaining)),negative:fixedPoolData(p).remaining<0,spentText:money(fixedPoolData(p).paid),assignedText:money(fixedPoolData(p).allocation),unpaidText:commitment(t,p)?money(commitment(t,p)):''})).join('')}</div>${bookingCards()}<button class="quiet" data-action="expense">Record a purchase already paid</button><button class="link" data-action="fixed-transfer">Review a budget move</button><p class="small">Future bills belong in Bookings. Only record expenses when money has actually been paid.</p>`;
+ $('#main').innerHTML=`${fundCard()}<div class="row"><h1>${esc(t.name)}</h1><span class="pill">Upcoming</span></div><p class="sub">${tripDates(t)} · ${esc(t.zone)}</p><section class="card"><h2>${x.dailyFundingShortfall?'Review daily backing':'Your trip is funded'}</h2>${x.dailyFundingShortfall?`<p class="notice negative">${money(x.dailyFundingShortfall)} more is needed to back the daily plan. Choose an available budget; no money is moved automatically.</p>`:''}${x.clock?.review?'<button class="notice detail-card" data-action="clock-review">Review travel clock ›</button>':''}<div class="row"><span>Fixed daily limit from ${esc(compactDate(x.plan.activationDate))}</span><strong>${money(limit)}</strong></div><div class="row"><span>Daily budget held for this trip</span><strong>${money(x.balances.daily)}</strong></div><p class="small">Savings start accumulating after each funded travel day ends. No allowance is available before the daily plan starts.</p><button class="quiet" data-action="fixed-plan">Review dates & daily limit</button></section><div class="pool-strip">${['hotels','transport','emergency'].map(p=>reserveCard({pool:p,label:names[p],amountText:money(Math.abs(fixedPoolData(p).remaining)),negative:fixedPoolData(p).remaining<0,spentText:money(fixedPoolData(p).paid),assignedText:money(fixedPoolData(p).allocation),unpaidText:commitment(t,p)?money(commitment(t,p)):''})).join('')}</div>${bookingCards()}<button class="quiet" data-action="expense">Record a purchase already paid</button><button class="link" data-action="fixed-transfer">Review a budget move</button><p class="small">Future bills belong in Bookings. Only record expenses when money has actually been paid.</p>`;
 }
 
 function dailyClarityPanel(showTomorrow=true){

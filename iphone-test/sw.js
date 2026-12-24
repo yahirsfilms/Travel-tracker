@@ -1,10 +1,11 @@
-const CACHE = "roam-iphone-test-shell-v1.8.3-faster-expenses";
+const CACHE = "roam-iphone-test-shell-2026-12-23-safe-restore";
 const ASSETS = [
   "./",
   "./index.html",
   "./style.css",
   "./app.js",
   "./expense-review.js",
+  "./trip-management.js",
   "./core.js",
   "./accounting.js",
   "./insights.js",
@@ -18,6 +19,7 @@ const ASSETS = [
   "./reserve-card.js",
   "./appearance.js",
   "./backup-file.js",
+  "./full-backup.js",
   "./reference-views.js",
   "./fixed-budget.js",
   "./coordinated-budget.js",
@@ -32,7 +34,7 @@ const ASSETS = [
   "./apple-touch-icon.png",
 ];
 self.addEventListener("install", (event) =>
-  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(ASSETS))),
+  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(ASSETS.map((asset) => new Request(asset, { cache: "reload" }))))),
 );
 self.addEventListener("message", (event) => {
   if (event.data === "ACTIVATE") self.skipWaiting();
